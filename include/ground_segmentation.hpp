@@ -70,6 +70,9 @@ public:
         bool enable_ransac2     = true;
 
         // ── CSF ────────────────────────────────────────────────────────────
+        // false = صحنه راست‌گرد (زمین در پایین/حداقل z) — داده فیوژن فعلی
+        // true  = نصب معکوس سنسور (زمین در بالا/بیشترین z) → نیاز به فلیپ z
+        bool   invert_z         = false;
         double cloth_resolution = 0.4;
         int    rigidness        = 2;
         double time_step        = 0.65;
@@ -159,6 +162,9 @@ public:
 
     struct Parameters {
         // ── تنظیمات نصب سنسور ─────────────────────────────────────────────
+        // false = صحنه راست‌گرد (زمین در پایین → elevation از min_z سلول)
+        // true  = نصب معکوس سنسور (زمین در بالا → elevation از max_z سلول)
+        bool  invert_z        = false;
         float lidar_height    = 0.4f;   // [m] فاصله لیدار تا زمین
 
         // ── GEM ────────────────────────────────────────────────────────────
@@ -178,8 +184,10 @@ public:
         float voxel_leaf_z = 0.02f;
 
         // ── PassThrough (z) ────────────────────────────────────────────────
-        float passthrough_min_z = 0.8f;
-        float passthrough_max_z = 2.2f;
+        // ⚠️ مقدار قبلی [0.8, 2.2] برای نصب معکوس بود و کل زمینِ راست‌گرد
+        //    را به obstacle می‌ریخت — برای صحنه راست‌گرد دور باند کف تنظیم شد
+        float passthrough_min_z = -0.5f;
+        float passthrough_max_z =  0.5f;
 
         // ── Radius Outlier ─────────────────────────────────────────────────
         float radius_search = 0.5f;
@@ -229,8 +237,15 @@ public:
 
     struct Parameters {
         // ── GPF ────────────────────────────────────────────────────────────
-        int   num_iter  = 3;      //     تعداد تکرار اصلاح صفحه
-        int   num_lpr   = 20;     //     تعداد نقاط برای محاسبه ارتفاع seed
+        // false = صحنه راست‌گرد (بذر از پایین‌ترین z)
+        // true  = نصب معکوس (بذر از بالاترین z — رفتار قبلی)
+        bool  invert_z  = false;
+        // [m] ارتفاع مورد انتظار کف در فریم پردازش — پایهٔ GPF:
+        // ارتفاع نصب سنسور معلوم است (در base_link، کفِ رانش ≈ 0)
+        float ground_z_hint = 0.0f;
+        int   num_iter  = 5;      //     تعداد تکرار اصلاح صفحه
+        int   num_lpr   = 200;    //     (منسوخ — LPR اکنون با هیستوگرام z
+                                  //     محاسبه می‌شود؛ فقط برای سازگاری نگه‌داشته شده)
         float th_seeds  = 0.40f;  // [m] آستانه پایین‌تر از LPR برای انتخاب seed
         float th_dist   = 0.20f;  // [m] حداکثر فاصله از صفحه → زمین
 
@@ -243,9 +258,11 @@ public:
         float voxel_leaf_y = 0.05f;
         float voxel_leaf_z = 0.02f;
 
-        // ── PassThrough (z) — اطراف ارتفاع لیدار تنظیم شود ───────────────
-        float passthrough_min_z = 0.8f;
-        float passthrough_max_z = 2.2f;
+        // ── PassThrough (z) ────────────────────────────────────────────────
+        // ⚠️ مقدار قبلی [0.8, 2.2] برای نصب معکوس بود — برای صحنه راست‌گرد
+        //    دور باند کف (z≈0) تنظیم شد
+        float passthrough_min_z = -0.5f;
+        float passthrough_max_z =  0.5f;
 
         // ── Radius Outlier ─────────────────────────────────────────────────
         float radius_search = 0.5f;

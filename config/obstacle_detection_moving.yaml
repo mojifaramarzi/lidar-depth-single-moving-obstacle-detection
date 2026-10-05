@@ -1,0 +1,119 @@
+# ============================================================
+#  obstacle_detection_moving.yaml — سناریوی APPROACH
+#  ربات با 0.5 m/s به سمت مانع ثابت حرکت می‌کند.
+#  مبنای پارامترها: نسخه کیفیت (obstacle_detection.yaml) — تغییرات کم است
+#  چون با 10 Hz و 0.5 m/s جابجایی ظاهری بین فریم‌ها فقط ~5cm است.
+# ============================================================
+ground_segmentation_fusion_node:
+  ros__parameters:
+    # ── فیوژن ───────────────────────────────────────────────
+    algorithm: "csf"
+    lidar1_topic: "/airy1/points"
+    lidar2_topic: "/airy2/points"
+    depth_topic: "/camera/camera/depth/color/points"
+    target_frame: "base_link"
+    lidar_voxel_leaf: 0.05
+    depth_voxel_leaf: 0.05
+    max_range: 12.0             # ROI crop — با سرعت 0.5 m/s زمان پاسخ ~24s
+    z_min_crop: -0.5            # ⚠️ در حرکت روی کف صاف، z کف در base_link ثابت می‌ماند
+    min_process_interval: 0.10  # 10 Hz → 5cm جابجایی ظاهری بین فریم‌ها
+
+    # ── جبران حرکت / همگام‌سازی ─────────────────────────────
+    # sensor→base_link ساکن است؛ جبران حرکت فقط از طریق فریم ثابت (odom) ممکن است.
+    # نیاز: odom→base_link با stamp پوشش‌دهندهٔ زمان سنسورها منتشر شود.
+    # اگر stamp_doctor stampها را به زمان دریافت نرمال می‌کند، این گزینه را false بگذارید
+    # (stamp دیگر زمان ثبت نیست و جبران، خطا اضافه می‌کند).
+    motion_compensation: false
+    fixed_frame: "odom"
+    depth_stamp_shift_ms: 0.0
+
+    # ── CSF ─────────────────────────────────────────────────
+    csf.invert_z: false
+    # ⚠️ لرزش حرکت: اگر زمینِ اشتباه (تکه‌های سقف/زیرکف) دیده شد،
+    #    class_threshold را از 0.30 به 0.35 افزایش دهید
+    csf.class_threshold: 0.30
+
+    # ── GEM ─────────────────────────────────────────────────
+    gem.invert_z: false
+    gem.lidar_height: 0.4
+    gem.cell_size: 0.15
+    gem.th_ground: 0.10
+    gem.th_height_diff: 0.30
+    gem.min_cell_points: 1
+    gem.smooth_radius: 1
+    gem.normal_k_search: 30
+    gem.normal_z_threshold: 0.85
+    gem.voxel_leaf_x: 0.05
+    gem.voxel_leaf_y: 0.05
+    gem.voxel_leaf_z: 0.02
+    gem.passthrough_min_z: -0.5
+    gem.passthrough_max_z: 0.5
+    gem.radius_search: 0.5
+    gem.min_neighbors: 2
+
+    # ── GPF ─────────────────────────────────────────────────
+    gpf.invert_z: false
+    gpf.ground_z_hint: 0.0      # [m] کف رانش در base_link — در حرکت روی کف صاف ثابت است
+    gpf.num_iter: 5
+    gpf.num_lpr: 200
+    gpf.th_seeds: 0.40
+    gpf.th_dist: 0.10
+    gpf.normal_k_search: 30
+    gpf.normal_z_threshold: 0.85
+    gpf.voxel_leaf_x: 0.05
+    gpf.voxel_leaf_y: 0.05
+    gpf.voxel_leaf_z: 0.02
+    gpf.passthrough_min_z: -0.5
+    gpf.passthrough_max_z: 0.5
+    gpf.radius_search: 0.5
+    gpf.min_neighbors: 2
+
+    # ── فیلتر چگالی پلاری ───────────────────────────────────
+    obs.use_polar_filter: true
+    obs.polar_radial_bin: 0.5
+    obs.polar_angular_bin: 1.0
+    obs.polar_min_points: 2
+    # حرکت ربات باعث می‌شود مانعِ ثابت در فریم ربات با 0.5 m/s به عقب
+    # حرکت کند؛ آستانه دور مانع کم‌نقطه را هم فعال نگه می‌داریم
+    obs.polar_far_range: 2.5
+    obs.polar_min_points_far: 1
+
+    # ── Adaptive Euclidean Clustering ───────────────────────
+    obs.adaptive_clustering: true
+    obs.cluster_eps_near: 0.15
+    obs.cluster_eps_slope: 0.02
+    obs.cluster_eps_max: 0.80
+    obs.cluster_eps_fixed: 0.30
+
+    # ── اندازه کلاستر ───────────────────────────────────────
+    obs.min_cluster_size: 10
+    obs.far_min_cluster_size: 4
+    obs.far_range: 15.0
+    obs.max_cluster_size: 100000
+
+    # ── فیلتر ابعادی ────────────────────────────────────────
+    obs.min_obstacle_height: 0.10
+    obs.max_obstacle_height: 0.50
+    obs.max_obstacle_width: 1.00
+    obs.max_obstacle_volume: 1.0
+    obs.wall_aspect_ratio: 3.0
+    obs.wall_min_width: 1.0
+
+    # ── ردیابی ──────────────────────────────────────────────
+    # با 10 Hz جابجایی ظاهری 5cm/fریم است؛ gate=0.8m بسیار ایمن.
+    # ⚠️ سرعت ترک‌های موانعِ ثابت به‌صورت ~-0.5 m/s در فریم ربات
+    #    گزارش می‌شود — این رفتار مورد انتظار است، باگ نیست.
+    obs.enable_tracking: true
+    obs.tracking_gate: 0.8
+    obs.track_max_age: 5
+    obs.min_range: 0.2
+
+    # ── تشخیص شکل ───────────────────────────────────────────
+    obs.enable_shape_classification: true
+    obs.board_thickness_max: 0.08
+    obs.board_planarity_min: 0.75
+    obs.board_min_area: 0.04
+    obs.box_min_dim: 0.10
+    obs.box_max_dim: 1.50
+    obs.keep_boards_only: false
+    obs.keep_boxes_only: false

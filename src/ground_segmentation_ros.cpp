@@ -55,6 +55,7 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     // ═══════════════════════════════════════════════════════════════════════
     //  پارامترهای الگوریتم CSF
     // ═══════════════════════════════════════════════════════════════════════
+    declare_parameter("csf.invert_z",           csf_segmentation_.params.invert_z);
     declare_parameter("csf.enable_csf",         csf_segmentation_.params.enable_csf);
     declare_parameter("csf.enable_voxel",        csf_segmentation_.params.enable_voxel);
     declare_parameter("csf.enable_passthrough",  csf_segmentation_.params.enable_passthrough);
@@ -86,6 +87,7 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     declare_parameter("csf.ransac_eps_angle_deg",      csf_segmentation_.params.ransac_eps_angle_deg);
     declare_parameter("csf.ransac_inlier_threshold",   csf_segmentation_.params.ransac_inlier_threshold);
 
+    get_parameter("csf.invert_z",           csf_segmentation_.params.invert_z);
     get_parameter("csf.enable_csf",         csf_segmentation_.params.enable_csf);
     get_parameter("csf.enable_voxel",        csf_segmentation_.params.enable_voxel);
     get_parameter("csf.enable_passthrough",  csf_segmentation_.params.enable_passthrough);
@@ -114,6 +116,7 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     // ═══════════════════════════════════════════════════════════════════════
     //  پارامترهای الگوریتم GEM
     // ═══════════════════════════════════════════════════════════════════════
+    declare_parameter("gem.invert_z",           gem_segmentation_.params.invert_z);
     declare_parameter("gem.lidar_height",       gem_segmentation_.params.lidar_height);
     declare_parameter("gem.cell_size",          gem_segmentation_.params.cell_size);
     declare_parameter("gem.th_ground",          gem_segmentation_.params.th_ground);
@@ -130,6 +133,7 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     declare_parameter("gem.radius_search",      gem_segmentation_.params.radius_search);
     declare_parameter("gem.min_neighbors",      gem_segmentation_.params.min_neighbors);
 
+    get_parameter("gem.invert_z",           gem_segmentation_.params.invert_z);
     get_parameter("gem.lidar_height",       gem_segmentation_.params.lidar_height);
     get_parameter("gem.cell_size",          gem_segmentation_.params.cell_size);
     get_parameter("gem.th_ground",          gem_segmentation_.params.th_ground);
@@ -149,6 +153,8 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     // ═══════════════════════════════════════════════════════════════════════
     //  پارامترهای الگوریتم GPF
     // ═══════════════════════════════════════════════════════════════════════
+    declare_parameter("gpf.invert_z",           gpf_segmentation_.params.invert_z);
+    declare_parameter("gpf.ground_z_hint",      gpf_segmentation_.params.ground_z_hint);
     declare_parameter("gpf.num_iter",           gpf_segmentation_.params.num_iter);
     declare_parameter("gpf.num_lpr",            gpf_segmentation_.params.num_lpr);
     declare_parameter("gpf.th_seeds",           gpf_segmentation_.params.th_seeds);
@@ -163,6 +169,8 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     declare_parameter("gpf.radius_search",      gpf_segmentation_.params.radius_search);
     declare_parameter("gpf.min_neighbors",      gpf_segmentation_.params.min_neighbors);
 
+    get_parameter("gpf.invert_z",           gpf_segmentation_.params.invert_z);
+    get_parameter("gpf.ground_z_hint",      gpf_segmentation_.params.ground_z_hint);
     get_parameter("gpf.num_iter",           gpf_segmentation_.params.num_iter);
     get_parameter("gpf.num_lpr",            gpf_segmentation_.params.num_lpr);
     get_parameter("gpf.th_seeds",           gpf_segmentation_.params.th_seeds);
@@ -186,6 +194,9 @@ GroundSegmentationROSNode::GroundSegmentationROSNode()
     // ─── Publisher های مشترک (نهایی) ──────────────────────────────────────
     ground_pub_   = create_publisher<sensor_msgs::msg::PointCloud2>("/ground_cloud",   10);
     obstacle_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/obstacle_cloud", 10);
+
+    // ─── Publisher runtime (زمان پردازش هر فریم بر حسب میلی‌ثانیه) ──────────
+    seg_runtime_pub_ = create_publisher<std_msgs::msg::Float64>("/seg_runtime_ms", 100);
 
     // ─── Publisher های میانی CSF ───────────────────────────────────────────
     csf_ground_pub_       = create_publisher<sensor_msgs::msg::PointCloud2>("/csf/ground",       10);
@@ -245,12 +256,21 @@ void GroundSegmentationROSNode::cloudCallback(
     pcl::PointCloud<PointT>::Ptr input_cloud(new pcl::PointCloud<PointT>);
     pcl::fromROSMsg(*msg, *input_cloud);
 
+    // زمان‌گیری runtime پردازش (تبدیل پیام بالا جزو هزینه الگوریتم نیست)؛
+    // نتیجه روی /seg_runtime_ms برای نود ارزیابی publish می‌شود (پروتکل §11)
+    const auto t0 = std::chrono::steady_clock::now();
+
     if (algorithm_ == "gem")
         runGEMPipeline(input_cloud, msg);
     else if (algorithm_ == "gpf")
         runGPFPipeline(input_cloud, msg);
     else
         runCSFPipeline(input_cloud, msg);
+
+    const auto t1 = std::chrono::steady_clock::now();
+    std_msgs::msg::Float64 rt_msg;
+    rt_msg.data = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    seg_runtime_pub_->publish(rt_msg);
 }
 
 // ============================================================

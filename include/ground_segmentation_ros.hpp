@@ -20,7 +20,10 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <pcl_conversions/pcl_conversions.h>
+
+#include <chrono>
 
 class GroundSegmentationROSNode : public rclcpp::Node
 {
@@ -53,6 +56,9 @@ private:
 
     // ── Subscriber ────────────────────────────────────────────────────────
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_;
+
+    // ── Publisher runtime (زمان پردازش هر فریم [ms] — معیار پروتکل §11) ───
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr seg_runtime_pub_;
 
     // ── Publisher های مشترک (نهایی) ───────────────────────────────────────
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr ground_pub_;

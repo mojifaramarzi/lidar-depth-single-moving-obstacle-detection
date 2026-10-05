@@ -1,4 +1,5 @@
 #include "ground_segmentation.hpp"
+#include <pcl/features/normal_3d_omp.h>   // نسخه چندنخی برای real-time
 #include <iostream>
 #include <numeric>
 #include <algorithm>
@@ -19,6 +20,14 @@ bool GroundSegmentation::convertAndFilter(
 {
     if (input_cloud->empty()) return false;
 
+    static bool mode_printed = false;
+    if (!mode_printed) {
+        std::cout << "[CSF] mode: " << (params.invert_z
+                    ? "INVERTED mount (z-flip ON, ground at max z)"
+                    : "UPRIGHT scene (z-flip OFF, ground at min z)") << std::endl;
+        mode_printed = true;
+    }
+
     for (const auto& p : input_cloud->points)
     {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
@@ -28,10 +37,13 @@ bool GroundSegmentation::convertAndFilter(
 
         valid_points.push_back(p);
 
+        // ⚠️ فلیپ فقط برای نصب معکوس سنسور (csf.invert_z=true) —
+        //    در صحنه راست‌گرد (زمین پایین) فلیپ باعث می‌شود CSF «سقف» را
+        //    زمین بگیرد. داده فیوژن فعلی راست‌گرد است → invert_z=false
         csf::Point pt;
         pt.x =  p.x;
         pt.y =  p.y;
-        pt.z = -p.z;
+        pt.z =  params.invert_z ? -p.z : p.z;
         csf_points.push_back(pt);
     }
     return !csf_points.empty();
@@ -79,10 +91,12 @@ void GroundSegmentation::applyNormalFilter(
     pcl::PointCloud<PointT>::Ptr&       ground_cloud,
     pcl::PointCloud<PointT>::Ptr&       normal_obstacle)
 {
-    pcl::NormalEstimation<PointT, pcl::Normal> ne;
+    // نسخه چندنخی (OpenMP) — تا 8x سریع‌تر از نسخه تک‌نخی
+    pcl::NormalEstimationOMP<PointT, pcl::Normal> ne;
     pcl::PointCloud<pcl::Normal>::Ptr normals(new pcl::PointCloud<pcl::Normal>);
     pcl::search::KdTree<PointT>::Ptr  tree(new pcl::search::KdTree<PointT>);
 
+    ne.setNumberOfThreads(0);   // 0 = همه هسته‌های در دسترس
     ne.setInputCloud(ground_raw);
     ne.setSearchMethod(tree);
     ne.setKSearch(params.normal_k_search);
@@ -424,6 +438,14 @@ GridKey GEMSegmentation::toGridKey(float x, float y) const
 ElevationMap GEMSegmentation::buildElevationMap(
     const pcl::PointCloud<PointT>::Ptr& cloud)
 {
+    static bool gem_mode_printed = false;
+    if (!gem_mode_printed) {
+        std::cout << "[GEM] mode: " << (params.invert_z
+                    ? "INVERTED mount (elevation = max_z)"
+                    : "UPRIGHT scene (elevation = min_z)") << std::endl;
+        gem_mode_printed = true;
+    }
+
     // محدوده ارتفاعی وسیع‌تر — قبلاً lidar_height ± 0.5m بود
     const float max_ground_z = params.lidar_height + 2.0f;
     const float min_ground_z = params.lidar_height - 2.0f;
@@ -448,8 +470,9 @@ ElevationMap GEMSegmentation::buildElevationMap(
         if (cell.count < params.min_cell_points) continue;
         if ((cell.max_z - cell.min_z) > params.th_height_diff) continue;
 
-        // برای لیدار معکوس: نزدیک‌ترین نقطه به سنسور (max_z) = زمین
-        cell.elevation = cell.max_z;
+        // نصب معکوس (invert_z=true): نزدیک‌ترین نقطه به سنسور (max_z) = زمین
+        // صحنه راست‌گرد (invert_z=false): پایین‌ترین نقطه سلول (min_z) = زمین
+        cell.elevation = params.invert_z ? cell.max_z : cell.min_z;
         cell.valid     = true;
     }
 
@@ -590,7 +613,10 @@ void GEMSegmentation::runGEM(
             continue;
         }
 
-        if (elevation != em.at(key).elevation || !(em.at(key).valid))
+        // BUGFIX: em.at(key) وقتی سلول در نقشه نیست out_of_range پرتاب می‌کرد
+        // و کل نود را می‌کشت — تشخیص interpolation فقط با find ایمن انجام می‌شود
+        auto cell_it = em.find(key);
+        if (cell_it == em.end() || !cell_it->second.valid)
             interp_count++;
 
         float dist = std::fabs(p.z - elevation);
@@ -614,10 +640,12 @@ void GEMSegmentation::applyNormalFilter(
     pcl::PointCloud<PointT>::Ptr&       ground_cloud,
     pcl::PointCloud<PointT>::Ptr&       normal_obstacle)
 {
-    pcl::NormalEstimation<PointT, pcl::Normal> ne;
+    // نسخه چندنخی (OpenMP) — تا 8x سریع‌تر از نسخه تک‌نخی
+    pcl::NormalEstimationOMP<PointT, pcl::Normal> ne;
     pcl::PointCloud<pcl::Normal>::Ptr normals(new pcl::PointCloud<pcl::Normal>);
     pcl::search::KdTree<PointT>::Ptr  tree(new pcl::search::KdTree<PointT>);
 
+    ne.setNumberOfThreads(0);   // 0 = همه هسته‌های در دسترس
     ne.setInputCloud(ground_raw);
     ne.setSearchMethod(tree);
     ne.setKSearch(params.normal_k_search);
@@ -824,24 +852,80 @@ void GPFSegmentation::runGPF(
         return;
     }
 
-    std::vector<size_t> idx(input->size());
-    std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b){
-        return input->points[a].z > input->points[b].z;
-    });
+    static bool gpf_mode_printed = false;
+    if (!gpf_mode_printed) {
+        std::cout << "[GPF] mode: " << (params.invert_z
+                    ? "INVERTED mount (seeds from highest z)"
+                    : "UPRIGHT scene (seeds from lowest z)") << std::endl;
+        gpf_mode_printed = true;
+    }
 
-    size_t lpr_count = std::min(static_cast<size_t>(params.num_lpr), idx.size());
-    float  lpr_z     = 0.0f;
-    for (size_t i = 0; i < lpr_count; ++i)
-        lpr_z += input->points[idx[i]].z;
-    lpr_z /= static_cast<float>(lpr_count);
+    // ── LPR مقاوم با هیستوگرام z دور ارتفاع مورد انتظار کف ─────────────
+    // ground_z_hint = ارتفاع کفِ رانش در فریم پردازش (base_link) — فرض
+    // استاندارد GPF: ارتفاع نصب سنسور معلوم است. در صحنه فیوژن، سطحِ
+    // چگالِ پایین‌تر از کفِ رانش وجود دارد (کفِ سالن در z≈-6 زیر سکوی
+    // تست) که روشِ «پایین‌ترین باندِ چگال» آن را به‌جای کفِ رانش برمی‌داشت
+    // و صفحه روی آن فیت می‌شد (LPR ≈ -6 / -11 در لاگ قبلی).
+    const float kBinW     = 0.02f;   // [m] پهنای بازهٔ هیستوگرام
+    const float kHalfBand = 0.60f;   // [m] نیم‌باند جستجو دور hint
+    const int   kBins     = static_cast<int>(2.0f * kHalfBand / kBinW);
+
+    std::vector<int> hist(kBins, 0);
+    for (const auto& p : input->points)
+    {
+        const float rel = p.z - (params.ground_z_hint - kHalfBand);
+        if (rel < 0.0f || rel >= 2.0f * kHalfBand) continue;
+        hist[static_cast<int>(rel / kBinW)]++;
+    }
+
+    int best_bin   = 0;
+    int best_count = 0;
+    for (int b = 0; b < kBins; ++b)
+        if (hist[b] > best_count) { best_count = hist[b]; best_bin = b; }
+
+    float lpr_z;
+    if (best_count > 0)
+    {
+        lpr_z = params.ground_z_hint - kHalfBand + (best_bin + 0.5f) * kBinW;
+    }
+    else
+    {
+        // fallback: اگر hint خیلی اشتباه باشد، باند یک‌متریِ لبهٔ صحنه
+        float edge = params.invert_z
+            ? -std::numeric_limits<float>::infinity()
+            :  std::numeric_limits<float>::infinity();
+        for (const auto& p : input->points)
+            if (params.invert_z ? (p.z > edge) : (p.z < edge)) edge = p.z;
+
+        std::fill(hist.begin(), hist.end(), 0);
+        for (const auto& p : input->points)
+        {
+            const float rel = params.invert_z ? (edge - p.z) : (p.z - edge);
+            if (rel < 0.0f || rel >= 1.0f) continue;
+            hist[static_cast<int>(rel / kBinW)]++;
+        }
+        best_bin = 0; best_count = 0;
+        for (int b = 0; b < kBins; ++b)
+            if (hist[b] > best_count) { best_count = hist[b]; best_bin = b; }
+        lpr_z = params.invert_z
+            ? (edge - (best_bin + 0.5f) * kBinW)
+            : (edge + (best_bin + 0.5f) * kBinW);
+    }
 
     std::cout << "[GPF] LPR height: " << lpr_z << " m" << std::endl;
 
     pcl::PointCloud<PointT>::Ptr seeds(new pcl::PointCloud<PointT>);
     for (const auto& p : input->points)
-        if (p.z > lpr_z - params.th_seeds)
+    {
+        // باند دوطرفه: نویز زیر کف (یا بالای سقف در نصب معکوس) وارد
+        // کوواریانسِ فیت صفحه نمی‌شود
+        const bool in_seed_band =
+            params.invert_z
+                ? (p.z > lpr_z - params.th_seeds && p.z < lpr_z + 0.25f)
+                : (p.z < lpr_z + params.th_seeds && p.z > lpr_z - 0.25f);
+        if (in_seed_band)
             seeds->points.push_back(p);
+    }
 
     if (seeds->empty()) {
         std::cout << "[GPF][WARN] نقطه seed یافت نشد — همه به obstacle رفتند" << std::endl;
@@ -920,10 +1004,12 @@ void GPFSegmentation::applyNormalFilter(
     pcl::PointCloud<PointT>::Ptr&       ground_cloud,
     pcl::PointCloud<PointT>::Ptr&       normal_obstacle)
 {
-    pcl::NormalEstimation<PointT, pcl::Normal> ne;
+    // نسخه چندنخی (OpenMP) — تا 8x سریع‌تر از نسخه تک‌نخی
+    pcl::NormalEstimationOMP<PointT, pcl::Normal> ne;
     pcl::PointCloud<pcl::Normal>::Ptr normals(new pcl::PointCloud<pcl::Normal>);
     pcl::search::KdTree<PointT>::Ptr  tree(new pcl::search::KdTree<PointT>);
 
+    ne.setNumberOfThreads(0);   // 0 = همه هسته‌های در دسترس
     ne.setInputCloud(ground_raw);
     ne.setSearchMethod(tree);
     ne.setKSearch(params.normal_k_search);

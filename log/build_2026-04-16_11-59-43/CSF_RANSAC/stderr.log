@@ -1,7 +1,0 @@
-[01m[K/home/mojtaba/ros2_ws/src/CSF_RANSAC/src/main.cpp:[m[K In function ‘[01m[Kint main(int, char**)[m[K’:
-[01m[K/home/mojtaba/ros2_ws/src/CSF_RANSAC/src/main.cpp:41:12:[m[K [01;31m[Kerror: [m[Kexpected primary-expression before ‘[01m[K.[m[K’ token
-   41 |         csf[01;31m[K.[m[Krun(*node);
-      |            [01;31m[K^[m[K
-gmake[2]: *** [CMakeFiles/ground_segmentation_node.dir/build.make:76: CMakeFiles/ground_segmentation_node.dir/src/main.cpp.o] Error 1
-gmake[1]: *** [CMakeFiles/Makefile2:137: CMakeFiles/ground_segmentation_node.dir/all] Error 2
-gmake: *** [Makefile:146: all] Error 2

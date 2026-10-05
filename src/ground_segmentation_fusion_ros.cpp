@@ -1,5 +1,10 @@
 #include "ground_segmentation_fusion_ros.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <tf2/exceptions.h>
+#include <tf2_ros/buffer_interface.h>
+
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  Plugin Implementations (CSF / GEM / GPF)                  ║
 // ╚══════════════════════════════════════════════════════════════╝
@@ -7,6 +12,7 @@
 void CSFFusionPlugin::declareParameters(rclcpp::Node* node)
 {
     auto& p = seg_.params;
+    node->declare_parameter("csf.invert_z",           p.invert_z);
     node->declare_parameter("csf.enable_csf",         p.enable_csf);
     node->declare_parameter("csf.enable_voxel",       p.enable_voxel);
     node->declare_parameter("csf.enable_passthrough", p.enable_passthrough);
@@ -36,6 +42,7 @@ void CSFFusionPlugin::declareParameters(rclcpp::Node* node)
 void CSFFusionPlugin::fetchParameters(rclcpp::Node* node)
 {
     auto& p = seg_.params;
+    node->get_parameter("csf.invert_z",           p.invert_z);
     node->get_parameter("csf.enable_csf",         p.enable_csf);
     node->get_parameter("csf.enable_voxel",       p.enable_voxel);
     node->get_parameter("csf.enable_passthrough", p.enable_passthrough);
@@ -74,6 +81,7 @@ void CSFFusionPlugin::process(const pcl::PointCloud<PointT>::Ptr& input,
 void GEMFusionPlugin::declareParameters(rclcpp::Node* node)
 {
     auto& p = seg_.params;
+    node->declare_parameter("gem.invert_z",           p.invert_z);
     node->declare_parameter("gem.lidar_height",       p.lidar_height);
     node->declare_parameter("gem.cell_size",          p.cell_size);
     node->declare_parameter("gem.th_ground",          p.th_ground);
@@ -94,6 +102,7 @@ void GEMFusionPlugin::declareParameters(rclcpp::Node* node)
 void GEMFusionPlugin::fetchParameters(rclcpp::Node* node)
 {
     auto& p = seg_.params;
+    node->get_parameter("gem.invert_z",           p.invert_z);
     node->get_parameter("gem.lidar_height",       p.lidar_height);
     node->get_parameter("gem.cell_size",          p.cell_size);
     node->get_parameter("gem.th_ground",          p.th_ground);
@@ -123,6 +132,8 @@ void GEMFusionPlugin::process(const pcl::PointCloud<PointT>::Ptr& input,
 void GPFFusionPlugin::declareParameters(rclcpp::Node* node)
 {
     auto& p = seg_.params;
+    node->declare_parameter("gpf.invert_z",           p.invert_z);
+    node->declare_parameter("gpf.ground_z_hint",      p.ground_z_hint);
     node->declare_parameter("gpf.num_iter",           p.num_iter);
     node->declare_parameter("gpf.num_lpr",            p.num_lpr);
     node->declare_parameter("gpf.th_seeds",           p.th_seeds);
@@ -141,6 +152,8 @@ void GPFFusionPlugin::declareParameters(rclcpp::Node* node)
 void GPFFusionPlugin::fetchParameters(rclcpp::Node* node)
 {
     auto& p = seg_.params;
+    node->get_parameter("gpf.invert_z",           p.invert_z);
+    node->get_parameter("gpf.ground_z_hint",      p.ground_z_hint);
     node->get_parameter("gpf.num_iter",           p.num_iter);
     node->get_parameter("gpf.num_lpr",            p.num_lpr);
     node->get_parameter("gpf.th_seeds",           p.th_seeds);
@@ -168,6 +181,7 @@ void GPFFusionPlugin::process(const pcl::PointCloud<PointT>::Ptr& input,
 
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  GroundSegmentationFusionNode + Obstacle Detection          ║
+// ║  نسخهٔ ۲ لیدار + ۱ دوربین عمق                               ║
 // ╚══════════════════════════════════════════════════════════════╝
 
 GroundSegmentationFusionNode::GroundSegmentationFusionNode()
@@ -176,31 +190,66 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     tf_buffer_   = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
+    // ── سنسورها — نام topicها باید با driverهای واقعی هم‌خوانی داشته باشد.
+    //    frame_id هر ابر از هدر پیام خوانده می‌شود و با TF لانچ‌فایل
+    //    (airy1_link / airy2_link / camera_depth_optical_frame) به base_link
+    //    تبدیل می‌شود؛ پس نام‌گذاری frame در درایورها باید مطابق لانچ باشد.
     declare_parameter("algorithm",       std::string("csf"));
-    declare_parameter("lidar_topic",     std::string("/rslidar_points"));
+    declare_parameter("lidar1_topic",    std::string("/airy1/points"));
+    declare_parameter("lidar2_topic",    std::string("/airy2/points"));
     declare_parameter("depth_topic",     std::string("/camera/camera/depth/color/points"));
     declare_parameter("target_frame",    std::string("base_link"));
     declare_parameter("lidar_voxel_leaf", 0.05);
     declare_parameter("depth_voxel_leaf", 0.05);
-
-    // ← پارامترهای obstacle detection
-    declare_parameter("cluster_tolerance",    0.30);
-    declare_parameter("min_cluster_size",     20);
-    declare_parameter("max_cluster_size",     50000);
-    declare_parameter("max_obstacle_height",  1.50);   // [m] حداکثر ارتفاع مانع
-    declare_parameter("wall_aspect_ratio",    3.00);   // حداکثر نسبت ارتفاع/عرض
+    declare_parameter("max_range",            12.0);   // [m] ROI crop
+    declare_parameter("z_min_crop",           -1000.0); // [m] حذف نقاط پایین‌تر از این (−1000 = off)
+    declare_parameter("min_process_interval", 0.10);   // [s] throttle (10 Hz)
+    declare_parameter("depth_stamp_shift_ms", 0.0);
+    declare_parameter("lidar1_stamp_shift_ms", 0.0);  // جبران آفست ساعت لیدار 1
+    declare_parameter("lidar2_stamp_shift_ms", 0.0);  // جبران آفست ساعت لیدار 2
+    // (جبران آفست دوربین با depth_stamp_shift_ms بالا)
+    declare_parameter("motion_compensation", false);  // جبران حرکت با TF از طریق fixed_frame
+    declare_parameter("fixed_frame", std::string("odom"));
+    declare_parameter("fusion.use_passthrough", false);  // PassThrough روی ابر فیوژن
+    declare_parameter("fusion.passthrough_field", std::string("z"));
+    declare_parameter("fusion.passthrough_min", -1000.0);
+    declare_parameter("fusion.passthrough_max",  1000.0);
+    declare_parameter("fusion.use_passthrough2", false);
+    declare_parameter("fusion.passthrough2_field", std::string("x"));
+    declare_parameter("fusion.passthrough2_min", -1000.0);
+    declare_parameter("fusion.passthrough2_max",  1000.0);
+    declare_parameter("fusion.use_passthrough3", false);
+    declare_parameter("fusion.passthrough3_field", std::string("y"));
+    declare_parameter("fusion.passthrough3_min", -1000.0);
+    declare_parameter("fusion.passthrough3_max",  1000.0);
 
     get_parameter("algorithm",       algorithm_name_);
-    get_parameter("lidar_topic",     lidar_topic_);
+    get_parameter("lidar1_topic",    lidar1_topic_);
+    get_parameter("lidar2_topic",    lidar2_topic_);
     get_parameter("depth_topic",     depth_topic_);
     get_parameter("target_frame",    target_frame_);
     get_parameter("lidar_voxel_leaf", lidar_voxel_leaf_);
     get_parameter("depth_voxel_leaf", depth_voxel_leaf_);
-    get_parameter("cluster_tolerance",    cluster_tolerance_);
-    get_parameter("min_cluster_size",     min_cluster_size_);
-    get_parameter("max_cluster_size",     max_cluster_size_);
-    get_parameter("max_obstacle_height",  max_obstacle_height_);
-    get_parameter("wall_aspect_ratio",    wall_aspect_ratio_);
+    get_parameter("max_range",            max_range_);
+    get_parameter("z_min_crop",           z_min_crop_);
+    get_parameter("min_process_interval", min_process_interval_);
+    get_parameter("depth_stamp_shift_ms", depth_stamp_shift_ms_);
+    get_parameter("lidar1_stamp_shift_ms", lidar1_stamp_shift_ms_);
+    get_parameter("lidar2_stamp_shift_ms", lidar2_stamp_shift_ms_);
+    get_parameter("motion_compensation", use_motion_comp_);
+    get_parameter("fixed_frame", fixed_frame_);
+    get_parameter("fusion.use_passthrough", use_passthrough_);
+    get_parameter("fusion.passthrough_field", passthrough_field_);
+    get_parameter("fusion.passthrough_min", passthrough_min_);
+    get_parameter("fusion.passthrough_max", passthrough_max_);
+    get_parameter("fusion.use_passthrough2", use_passthrough2_);
+    get_parameter("fusion.passthrough2_field", passthrough2_field_);
+    get_parameter("fusion.passthrough2_min", passthrough2_min_);
+    get_parameter("fusion.passthrough2_max", passthrough2_max_);
+    get_parameter("fusion.use_passthrough3", use_passthrough3_);
+    get_parameter("fusion.passthrough3_field", passthrough3_field_);
+    get_parameter("fusion.passthrough3_min", passthrough3_min_);
+    get_parameter("fusion.passthrough3_max", passthrough3_max_);
 
     algorithm_ = createPlugin(algorithm_name_);
     if (!algorithm_) {
@@ -213,35 +262,80 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     algorithm_->declareParameters(this);
     algorithm_->fetchParameters(this);
 
-    // ── Publishers ───────────────────────────────────────────────────────
-    fused_pub_        = create_publisher<sensor_msgs::msg::PointCloud2>("/fused_cloud",        10);
-    ground_pub_       = create_publisher<sensor_msgs::msg::PointCloud2>("/ground_cloud",       10);
-    obstacle_pub_     = create_publisher<sensor_msgs::msg::PointCloud2>("/obstacle_cloud",     10);
-    algo_ground_pub_  = create_publisher<sensor_msgs::msg::PointCloud2>("/algo/ground",        10);
-    algo_obstacle_pub_= create_publisher<sensor_msgs::msg::PointCloud2>("/algo/obstacle",      10);
+    // ── پارامترهای Obstacle Detection ────────────────────────────────────
+    declareObstacleParameters();
+    fetchObstacleParameters();
 
-    // ← جدید: obstacle detection publishers
+    // ── Publishers ───────────────────────────────────────────────────────
+    fused_pub_         = create_publisher<sensor_msgs::msg::PointCloud2>("/fused_cloud",        10);
+    ground_pub_        = create_publisher<sensor_msgs::msg::PointCloud2>("/ground_cloud",       10);
+    obstacle_pub_      = create_publisher<sensor_msgs::msg::PointCloud2>("/obstacle_cloud",     10);
+    algo_ground_pub_   = create_publisher<sensor_msgs::msg::PointCloud2>("/algo/ground",        10);
+    algo_obstacle_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/algo/obstacle",      10);
+
     obstacle_markers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("/obstacle_markers", 10);
     obstacle_poses_pub_   = create_publisher<geometry_msgs::msg::PoseArray>("/obstacle_poses", 10);
+    board_poses_pub_      = create_publisher<geometry_msgs::msg::PoseArray>("/board_poses", 10);
+    box_poses_pub_        = create_publisher<geometry_msgs::msg::PoseArray>("/box_poses", 10);
+    seg_runtime_pub_      = create_publisher<std_msgs::msg::Float64>("/seg_runtime_ms", 100);
 
     // ── Subscribers ──────────────────────────────────────────────────────
-    lidar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        lidar_topic_, rclcpp::QoS(10).reliable(),
-        std::bind(&GroundSegmentationFusionNode::lidarCallback, this, std::placeholders::_1));
+    lidar1_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+        lidar1_topic_, rclcpp::QoS(10).reliable(),
+        std::bind(&GroundSegmentationFusionNode::lidar1Callback, this, std::placeholders::_1));
+
+    lidar2_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+        lidar2_topic_, rclcpp::QoS(10).reliable(),
+        std::bind(&GroundSegmentationFusionNode::lidar2Callback, this, std::placeholders::_1));
 
     depth_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         depth_topic_, rclcpp::QoS(10).reliable(),
         std::bind(&GroundSegmentationFusionNode::depthCallback, this, std::placeholders::_1));
 
+    auto& op = obstacle_detector_.params;
     RCLCPP_INFO(get_logger(), "================================================");
     RCLCPP_INFO(get_logger(), "  Ground Segmentation + Obstacle Detection");
+    RCLCPP_INFO(get_logger(), "  (2x LiDAR + 1x Depth Camera fusion)");
     RCLCPP_INFO(get_logger(), "  Algorithm     : %s", algorithm_name_.c_str());
-    RCLCPP_INFO(get_logger(), "  LiDAR topic   : %s", lidar_topic_.c_str());
+    RCLCPP_INFO(get_logger(), "  LiDAR 1 topic : %s", lidar1_topic_.c_str());
+    RCLCPP_INFO(get_logger(), "  LiDAR 2 topic : %s", lidar2_topic_.c_str());
     RCLCPP_INFO(get_logger(), "  Depth topic   : %s", depth_topic_.c_str());
     RCLCPP_INFO(get_logger(), "  Target frame  : %s", target_frame_.c_str());
-    RCLCPP_INFO(get_logger(), "  Cluster tol   : %.2f m", cluster_tolerance_);
-    RCLCPP_INFO(get_logger(), "  Max height    : %.2f m", max_obstacle_height_);
-    RCLCPP_INFO(get_logger(), "  Wall ratio    : %.1f",   wall_aspect_ratio_);
+    RCLCPP_INFO(get_logger(), "  Max range     : %.1f m (ROI crop)", max_range_);
+    RCLCPP_INFO(get_logger(), "  Z min crop    : %.2f m (sub-floor removal%s)",
+        z_min_crop_, z_min_crop_ > -999.0 ? "" : " [OFF]");
+    RCLCPP_INFO(get_logger(), "  Min interval  : %.2f s (throttle)", min_process_interval_);
+    RCLCPP_INFO(get_logger(), "  Motion comp   : %s (fixed_frame=%s) | stamp shifts: L1=%.1f L2=%.1f D=%.1f ms",
+        use_motion_comp_ ? "ON" : "OFF", fixed_frame_.c_str(),
+        lidar1_stamp_shift_ms_, lidar2_stamp_shift_ms_, depth_stamp_shift_ms_);
+    RCLCPP_INFO(get_logger(), "  [PassThrough 1] %s (%s in [%.2f, %.2f])",
+        use_passthrough_ ? "ON" : "OFF",
+        passthrough_field_.c_str(), passthrough_min_, passthrough_max_);
+    RCLCPP_INFO(get_logger(), "  [PassThrough 2] %s (%s in [%.2f, %.2f])",
+        use_passthrough2_ ? "ON" : "OFF",
+        passthrough2_field_.c_str(), passthrough2_min_, passthrough2_max_);
+    RCLCPP_INFO(get_logger(), "  [PassThrough 3] %s (%s in [%.2f, %.2f])",
+        use_passthrough3_ ? "ON" : "OFF",
+        passthrough3_field_.c_str(), passthrough3_min_, passthrough3_max_);
+    RCLCPP_INFO(get_logger(), "  [PolarFilter] %s (r_bin=%.2f m, theta_bin=%.1f deg, min_pts=%d)",
+        op.use_polar_filter ? "ON" : "OFF",
+        op.polar_radial_bin, op.polar_angular_bin, op.polar_min_points);
+    RCLCPP_INFO(get_logger(), "  [Clustering]  %s (eps=%.2f+%.3f*r, max=%.2f)",
+        op.adaptive_clustering ? "ADAPTIVE" : "FIXED",
+        op.cluster_eps_near, op.cluster_eps_slope, op.cluster_eps_max);
+    RCLCPP_INFO(get_logger(), "  [Size]        min=%d pts, far_min=%d @ >%.1f m",
+        op.min_cluster_size, op.far_min_cluster_size, op.far_range);
+    RCLCPP_INFO(get_logger(), "  [Dims]        h=[%.2f, %.2f] m, max_w=%.2f m, max_vol=%.1f m3",
+        op.min_obstacle_height, op.max_obstacle_height,
+        op.max_obstacle_width, op.max_obstacle_volume);
+    RCLCPP_INFO(get_logger(), "  [Tracking]    %s (gate=%.2f m, max_age=%d)",
+        op.enable_tracking ? "ON" : "OFF", op.tracking_gate, op.track_max_age);
+    RCLCPP_INFO(get_logger(), "  [Shapes]      %s (board: thr<=%.2f m, P>=%.2f | box: %.2f-%.2f m)%s%s",
+        op.enable_shape_classification ? "ON" : "OFF",
+        op.board_thickness_max, op.board_planarity_min,
+        op.box_min_dim, op.box_max_dim,
+        op.keep_boards_only ? " | BOARDS-ONLY" : "",
+        op.keep_boxes_only  ? " | BOXES-ONLY"  : "");
     RCLCPP_INFO(get_logger(), "================================================");
 }
 
@@ -253,212 +347,504 @@ std::unique_ptr<FusionAlgorithmPlugin> GroundSegmentationFusionNode::createPlugi
     return nullptr;
 }
 
-void GroundSegmentationFusionNode::lidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+void GroundSegmentationFusionNode::declareObstacleParameters()
+{
+    auto& p = obstacle_detector_.params;
+    declare_parameter("obs.use_polar_filter",   p.use_polar_filter);
+    declare_parameter("obs.polar_radial_bin",   p.polar_radial_bin);
+    declare_parameter("obs.polar_angular_bin",  p.polar_angular_bin);
+    declare_parameter("obs.polar_min_points",   p.polar_min_points);
+    declare_parameter("obs.polar_far_range",      p.polar_far_range);
+    declare_parameter("obs.polar_min_points_far", p.polar_min_points_far);
+    declare_parameter("obs.adaptive_clustering",p.adaptive_clustering);
+    declare_parameter("obs.cluster_eps_near",   p.cluster_eps_near);
+    declare_parameter("obs.cluster_eps_slope",  p.cluster_eps_slope);
+    declare_parameter("obs.cluster_eps_max",    p.cluster_eps_max);
+    declare_parameter("obs.cluster_eps_fixed",  p.cluster_eps_fixed);
+    declare_parameter("obs.min_cluster_size",     p.min_cluster_size);
+    declare_parameter("obs.far_min_cluster_size", p.far_min_cluster_size);
+    declare_parameter("obs.far_range",            p.far_range);
+    declare_parameter("obs.max_cluster_size",     p.max_cluster_size);
+    declare_parameter("obs.min_obstacle_height",  p.min_obstacle_height);
+    declare_parameter("obs.max_obstacle_height",  p.max_obstacle_height);
+    declare_parameter("obs.max_obstacle_width",   p.max_obstacle_width);
+    declare_parameter("obs.max_obstacle_volume",  p.max_obstacle_volume);
+    declare_parameter("obs.wall_aspect_ratio",    p.wall_aspect_ratio);
+    declare_parameter("obs.wall_min_width",       p.wall_min_width);
+    declare_parameter("obs.enable_tracking",      p.enable_tracking);
+    declare_parameter("obs.tracking_gate",        p.tracking_gate);
+    declare_parameter("obs.track_max_age",        p.track_max_age);
+    declare_parameter("obs.min_range",            p.min_range);
+    declare_parameter("obs.enable_shape_classification", p.enable_shape_classification);
+    declare_parameter("obs.board_thickness_max",  p.board_thickness_max);
+    declare_parameter("obs.board_planarity_min",  p.board_planarity_min);
+    declare_parameter("obs.board_min_area",       p.board_min_area);
+    declare_parameter("obs.box_min_dim",          p.box_min_dim);
+    declare_parameter("obs.box_max_dim",          p.box_max_dim);
+    declare_parameter("obs.keep_boards_only",     p.keep_boards_only);
+    declare_parameter("obs.keep_boxes_only",      p.keep_boxes_only);
+}
+
+void GroundSegmentationFusionNode::fetchObstacleParameters()
+{
+    auto& p = obstacle_detector_.params;
+    get_parameter("obs.use_polar_filter",   p.use_polar_filter);
+    get_parameter("obs.polar_radial_bin",   p.polar_radial_bin);
+    get_parameter("obs.polar_angular_bin",  p.polar_angular_bin);
+    get_parameter("obs.polar_min_points",   p.polar_min_points);
+    get_parameter("obs.polar_far_range",      p.polar_far_range);
+    get_parameter("obs.polar_min_points_far", p.polar_min_points_far);
+    get_parameter("obs.adaptive_clustering",p.adaptive_clustering);
+    get_parameter("obs.cluster_eps_near",   p.cluster_eps_near);
+    get_parameter("obs.cluster_eps_slope",  p.cluster_eps_slope);
+    get_parameter("obs.cluster_eps_max",    p.cluster_eps_max);
+    get_parameter("obs.cluster_eps_fixed",  p.cluster_eps_fixed);
+    get_parameter("obs.min_cluster_size",     p.min_cluster_size);
+    get_parameter("obs.far_min_cluster_size", p.far_min_cluster_size);
+    get_parameter("obs.far_range",            p.far_range);
+    get_parameter("obs.max_cluster_size",     p.max_cluster_size);
+    get_parameter("obs.min_obstacle_height",  p.min_obstacle_height);
+    get_parameter("obs.max_obstacle_height",  p.max_obstacle_height);
+    get_parameter("obs.max_obstacle_width",   p.max_obstacle_width);
+    get_parameter("obs.max_obstacle_volume",  p.max_obstacle_volume);
+    get_parameter("obs.wall_aspect_ratio",    p.wall_aspect_ratio);
+    get_parameter("obs.wall_min_width",       p.wall_min_width);
+    get_parameter("obs.enable_tracking",      p.enable_tracking);
+    get_parameter("obs.tracking_gate",        p.tracking_gate);
+    get_parameter("obs.track_max_age",        p.track_max_age);
+    get_parameter("obs.min_range",            p.min_range);
+    get_parameter("obs.enable_shape_classification", p.enable_shape_classification);
+    get_parameter("obs.board_thickness_max",  p.board_thickness_max);
+    get_parameter("obs.board_planarity_min",  p.board_planarity_min);
+    get_parameter("obs.board_min_area",       p.board_min_area);
+    get_parameter("obs.box_min_dim",          p.box_min_dim);
+    get_parameter("obs.box_max_dim",          p.box_max_dim);
+    get_parameter("obs.keep_boards_only",     p.keep_boards_only);
+    get_parameter("obs.keep_boxes_only",      p.keep_boxes_only);
+}
+
+// ── callback ها — با محافظت در برابر پردازش مجدد استamp تکراری ──────────
+// (در پخش bag ممکن است یک پیام چندبار برسد؛ برای هر سنسور فقط استampهای
+//  جدیدتر از آخرین پردازش قبول می‌شوند. اگر استamp یک سنسور به‌شکل
+//  محسوسی «عقب‌تر» برگشت، bag از ابتدا پخش شده (--loop / replay) و
+//  وضعیت fusion ریست می‌شود تا پردازش ادامه پیدا کند)
+
+bool GroundSegmentationFusionNode::acceptMessage(
+    const rclcpp::Time& stamp,
+    SensorId sensor,
+    const std::string& frame_id)
+{
+    auto& last = last_fused_stamp_[static_cast<int>(sensor)];
+
+    if (stamp > last)
+        return true;
+
+    // stamp به‌شکل محسوسی قدیمی‌تر = bag دوباره از ابتدا پخش شده (replay / --loop)
+    if (last.nanoseconds() != 0 &&
+        stamp < last - rclcpp::Duration::from_seconds(2.0))
+    {
+        RCLCPP_WARN(get_logger(),
+            "[REPLAY] stamp reset on '%s' (%.2f -> %.2f) — fusion state reset",
+            frame_id.c_str(), last.seconds(), stamp.seconds());
+
+        for (auto& s : last_fused_stamp_)
+            s = rclcpp::Time(0, 0, RCL_ROS_TIME);
+        lidar1_buf_.clear();
+        lidar2_buf_.clear();
+        depth_buf_.clear();
+        has_last_ref_ = false;
+        obstacle_detector_.resetTracks();   // ID ترک‌ها هم تازه شود
+        has_last_stamp_ = false;            // dt ردیابی از نو حساب شود
+        return true;
+    }
+
+    return false;   // پیام تکراری/قدیمی — رد شود
+}
+
+void GroundSegmentationFusionNode::lidar1Callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
-    latest_lidar_msg_ = msg;
+
+    // جبران آفست ثابت ساعت لیدار 1 (قبل از بافر و acceptMessage اعمال می‌شود)
+    if (std::fabs(lidar1_stamp_shift_ms_) > 1e-6) {
+        rclcpp::Time shifted(msg->header.stamp);
+        shifted = shifted + rclcpp::Duration::from_seconds(lidar1_stamp_shift_ms_ / 1000.0);
+        msg->header.stamp = shifted;   // تبدیل ضمنی rclcpp::Time → msg (سازگار با Humble)
+    }
+
+    if (!acceptMessage(rclcpp::Time(msg->header.stamp),
+                       SensorId::LIDAR1, msg->header.frame_id))
+        return;
+    lidar1_buf_.push_back(msg);
+    if (lidar1_buf_.size() > kSensorBufSize) lidar1_buf_.pop_front();
+    tryProcessFusion();
+}
+
+void GroundSegmentationFusionNode::lidar2Callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+{
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+
+    // جبران آفست ثابت ساعت لیدار 2 (قبل از بافر و acceptMessage اعمال می‌شود)
+    if (std::fabs(lidar2_stamp_shift_ms_) > 1e-6) {
+        rclcpp::Time shifted(msg->header.stamp);
+        shifted = shifted + rclcpp::Duration::from_seconds(lidar2_stamp_shift_ms_ / 1000.0);
+        msg->header.stamp = shifted;   // تبدیل ضمنی rclcpp::Time → msg (سازگار با Humble)
+    }
+
+    if (!acceptMessage(rclcpp::Time(msg->header.stamp),
+                       SensorId::LIDAR2, msg->header.frame_id))
+        return;
+    lidar2_buf_.push_back(msg);
+    if (lidar2_buf_.size() > kSensorBufSize) lidar2_buf_.pop_front();
     tryProcessFusion();
 }
 
 void GroundSegmentationFusionNode::depthCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
-    latest_depth_msg_ = msg;
+
+    // جبران آفست ثابت ساعت دوربین (با stamp_sync_check.py اندازه‌گیری شود).
+    // اگر stamp_doctor روی topicها اعمال شده، این مقدار باید 0 بماند.
+    if (std::fabs(depth_stamp_shift_ms_) > 1e-6) {
+        rclcpp::Time shifted(msg->header.stamp);
+        shifted = shifted + rclcpp::Duration::from_seconds(depth_stamp_shift_ms_ / 1000.0);
+        msg->header.stamp = shifted;
+    }
+
+    if (!acceptMessage(rclcpp::Time(msg->header.stamp),
+                       SensorId::DEPTH, msg->header.frame_id))
+        return;
+    depth_buf_.push_back(msg);
+    if (depth_buf_.size() > kSensorBufSize) depth_buf_.pop_front();
     tryProcessFusion();
+}
+
+sensor_msgs::msg::PointCloud2::SharedPtr GroundSegmentationFusionNode::nearestMsg(
+    const std::deque<sensor_msgs::msg::PointCloud2::SharedPtr>& buf,
+    const rclcpp::Time& ref) const
+{
+    if (buf.empty()) return nullptr;
+    auto best = buf.front();
+    double best_dt = std::fabs((rclcpp::Time(best->header.stamp) - ref).seconds());
+    for (const auto& m : buf) {
+        const double d = std::fabs((rclcpp::Time(m->header.stamp) - ref).seconds());
+        if (d < best_dt) { best_dt = d; best = m; }
+    }
+    return best;
 }
 
 void GroundSegmentationFusionNode::tryProcessFusion()
 {
-    if (!latest_lidar_msg_ || !latest_depth_msg_) return;
+    // هر سه سنسور باید حداقل یک بار داده داده باشند
+    if (lidar1_buf_.empty() || lidar2_buf_.empty() || depth_buf_.empty()) return;
 
-    RCLCPP_INFO(get_logger(), "[FUSION] Processing...");
+    // ── stamp مرجع: جدیدترین stamp میان سه سنسور ─────────────────────────
+    const rclcpp::Time s1(lidar1_buf_.back()->header.stamp);
+    const rclcpp::Time s2(lidar2_buf_.back()->header.stamp);
+    const rclcpp::Time sd(depth_buf_.back()->header.stamp);
+    const rclcpp::Time ref_stamp = std::max({s1, s2, sd});
 
-    auto lidar_cloud = transformCloud(*latest_lidar_msg_, 
-        latest_lidar_msg_->header.frame_id, target_frame_);
-    auto depth_cloud = transformCloud(*latest_depth_msg_,
-        latest_depth_msg_->header.frame_id, target_frame_);
-    if (!lidar_cloud || !depth_cloud) return;
+    // فریم جدیدتری نسبت به آخرین پردازش نیامده (مثلاً پیام قدیمی‌تر یک سنسور رسیده)
+    if (has_last_ref_ && ref_stamp <= last_ref_stamp_) return;
 
-    auto lidar_ds = voxelDownsample(lidar_cloud, lidar_voxel_leaf_);
-    auto depth_ds = voxelDownsample(depth_cloud, depth_voxel_leaf_);
+    // ── Throttle ──────────────────────────────────────────────────────────
+    const auto now = get_clock()->now();
+    if (has_last_process_ &&
+        (now - last_process_time_).seconds() < min_process_interval_)
+        return;
+    last_process_time_ = now;
+    has_last_process_  = true;
+    last_ref_stamp_    = ref_stamp;
+    has_last_ref_      = true;
+
+    // ── انتخاب نزدیک‌ترین پیام هر سنسور به stamp مرجع ────────────────────
+    auto lidar1_msg = nearestMsg(lidar1_buf_, ref_stamp);
+    auto lidar2_msg = nearestMsg(lidar2_buf_, ref_stamp);
+    auto depth_msg  = nearestMsg(depth_buf_,  ref_stamp);
+    if (!lidar1_msg || !lidar2_msg || !depth_msg) return;
+
+    RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f | dL1=%.0f dL2=%.0f dD=%.0f ms",
+        ref_stamp.seconds(),
+        std::fabs((rclcpp::Time(lidar1_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
+        std::fabs((rclcpp::Time(lidar2_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
+        std::fabs((rclcpp::Time(depth_msg->header.stamp)  - ref_stamp).seconds()) * 1000.0);
+
+    // ── تبدیل هر سه ابر به target_frame در زمان مرجع ─────────────────────
+    auto lidar1_cloud = transformCloud(*lidar1_msg,
+        lidar1_msg->header.frame_id, target_frame_, ref_stamp);
+    auto lidar2_cloud = transformCloud(*lidar2_msg,
+        lidar2_msg->header.frame_id, target_frame_, ref_stamp);
+    auto depth_cloud = transformCloud(*depth_msg,
+        depth_msg->header.frame_id, target_frame_, ref_stamp);
+    if (!lidar1_cloud || !lidar2_cloud || !depth_cloud) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "[FUSION] frame dropped (TF unavailable) — total drops: %ld", tf_drop_count_);
+        return;
+    }
+
+    // ── داون‌سیمپل جداگانه (لیدارها دقیق‌تر از دوربین عمق) ───────────────
+    auto lidar1_ds = voxelDownsample(lidar1_cloud, lidar_voxel_leaf_);
+    auto lidar2_ds = voxelDownsample(lidar2_cloud, lidar_voxel_leaf_);
+    auto depth_ds  = voxelDownsample(depth_cloud,  depth_voxel_leaf_);
 
     pcl::PointCloud<PointT>::Ptr fused(new pcl::PointCloud<PointT>);
-    *fused += *lidar_ds;
+    *fused += *lidar1_ds;
+    *fused += *lidar2_ds;
     *fused += *depth_ds;
 
-    RCLCPP_INFO(get_logger(), "[FUSION] LiDAR: %zu | Depth: %zu | Fused: %zu",
-        lidar_ds->size(), depth_ds->size(), fused->size());
+    // ── ROI crop ─────────────────────────────────────────────────────────
+    auto fused_cropped = cropByRange(fused, max_range_);
+    if (z_min_crop_ > -999.0)
+        fused_cropped = cropByZMin(fused_cropped, z_min_crop_);
 
-    publishCloud(latest_lidar_msg_->header, fused, fused_pub_);
+    // ── PassThrough (حداکثر ۳ فیلتر پیاپی) ───────────────────────────────
+    if (use_passthrough_)
+        fused_cropped = applyPassThrough(fused_cropped,
+            passthrough_field_, passthrough_min_, passthrough_max_);
+    if (use_passthrough2_)
+        fused_cropped = applyPassThrough(fused_cropped,
+            passthrough2_field_, passthrough2_min_, passthrough2_max_);
+    if (use_passthrough3_)
+        fused_cropped = applyPassThrough(fused_cropped,
+            passthrough3_field_, passthrough3_min_, passthrough3_max_);
+
+    RCLCPP_INFO(get_logger(), "[FUSION] L1: %zu | L2: %zu | Depth: %zu | Fused: %zu | ROI: %zu",
+        lidar1_ds->size(), lidar2_ds->size(), depth_ds->size(),
+        fused->size(), fused_cropped->size());
+
+    // ── هدر خروجی: stamp مرجع (همهٔ خروجی‌ها یک زمان دارند) ─────────────
+    std_msgs::msg::Header ref_header = lidar1_msg->header;
+    ref_header.stamp = ref_stamp;
+
+    publishCloud(ref_header, fused_cropped, fused_pub_);
 
     FusionSegmentationOutput result;
-    algorithm_->process(fused, result);
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        algorithm_->process(fused_cropped, result);
+    } catch (const std::exception& e) {
+        RCLCPP_ERROR(get_logger(), "[FUSION] segmentation failed: %s", e.what());
+        return;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    std_msgs::msg::Float64 rt_msg;
+    rt_msg.data = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    seg_runtime_pub_->publish(rt_msg);
 
     RCLCPP_INFO(get_logger(), "[FUSION] Ground: %zu | Obstacle: %zu",
         result.ground->size(), result.obstacle->size());
 
-    publishCloud(latest_lidar_msg_->header, result.ground,   ground_pub_);
-    publishCloud(latest_lidar_msg_->header, result.obstacle, obstacle_pub_);
-    publishCloud(latest_lidar_msg_->header, result.ground,   algo_ground_pub_);
-    publishCloud(latest_lidar_msg_->header, result.obstacle, algo_obstacle_pub_);
+    publishCloud(ref_header, result.ground,   ground_pub_);
+    publishCloud(ref_header, result.obstacle, obstacle_pub_);
+    publishCloud(ref_header, result.ground,   algo_ground_pub_);
+    publishCloud(ref_header, result.obstacle, algo_obstacle_pub_);
 
-    // ← جدید: تشخیص موانع
-    detectObstacles(result.obstacle, latest_lidar_msg_->header);
+    // حتی اگر ابر مانع خالی باشد صدا زده می‌شود تا trackها coast کنند
+    detectObstacles(result.obstacle, ref_header);
+
+    // ── علامت‌گذاری stampهای پردازش‌شده برای هر سنسور ───────────────────
+    last_fused_stamp_[static_cast<int>(SensorId::LIDAR1)] = rclcpp::Time(lidar1_msg->header.stamp);
+    last_fused_stamp_[static_cast<int>(SensorId::LIDAR2)] = rclcpp::Time(lidar2_msg->header.stamp);
+    last_fused_stamp_[static_cast<int>(SensorId::DEPTH)]  = rclcpp::Time(depth_msg->header.stamp);
 }
 
 
 // ╔══════════════════════════════════════════════════════════════╗
-// ║  Obstacle Detection — Euclidean Clustering + BBox           ║
+// ║  Obstacle Detection — Polar Filter + Adaptive Clustering    ║
+// ║  + OBB + Tracking (با coasted tracks)                       ║
 // ╚══════════════════════════════════════════════════════════════╝
+
+// ساخت ColorRGBA ساده
+static std_msgs::msg::ColorRGBA makeColor(float r, float g, float b, float a)
+{
+    std_msgs::msg::ColorRGBA c;
+    c.r = r; c.g = g; c.b = b; c.a = a;
+    return c;
+}
+
+// پالت رنگ برای موانع نامشخص (بر اساس id)
+static std_msgs::msg::ColorRGBA idColor(int id, float alpha)
+{
+    static const float palette[][3] = {
+        {1.0f, 0.2f, 0.2f}, {0.2f, 1.0f, 0.2f}, {0.3f, 0.4f, 1.0f},
+        {1.0f, 1.0f, 0.1f}, {1.0f, 0.2f, 1.0f}, {0.1f, 1.0f, 1.0f},
+        {1.0f, 0.6f, 0.1f}, {0.7f, 0.3f, 1.0f}, {0.9f, 0.5f, 0.4f},
+        {0.4f, 0.9f, 0.5f},
+    };
+    const auto& c = palette[id % 10];
+    return makeColor(c[0], c[1], c[2], alpha);
+}
+
+// رنگ/namespace/برچسب بر اساس کلاس شکل
+static void shapeStyle(const OrientedBox& b, int id,
+                       std::string& ns, std_msgs::msg::ColorRGBA& color, std::string& tag)
+{
+    switch (b.shape_class)
+    {
+        case ShapeClass::BOARD:
+            ns = "boards";   color = makeColor(1.0f, 0.55f, 0.0f, 0.6f); tag = "B"; break;
+        case ShapeClass::BOX:
+            ns = "boxes";    color = makeColor(0.2f, 0.9f, 0.3f, 0.6f);  tag = "X"; break;
+        default:
+            ns = "obstacles"; color = idColor(id, 0.5f);                tag = "";  break;
+    }
+}
 
 void GroundSegmentationFusionNode::detectObstacles(
     const pcl::PointCloud<PointT>::Ptr& obstacle_cloud,
     const std_msgs::msg::Header& header)
 {
-    if (obstacle_cloud->empty()) {
-        // اگر مانعی نیست، markerهای قبلی را پاک کن
-        visualization_msgs::msg::MarkerArray clear_markers;
-        visualization_msgs::msg::Marker delete_all;
-        delete_all.action = visualization_msgs::msg::Marker::DELETEALL;
-        clear_markers.markers.push_back(delete_all);
-        obstacle_markers_pub_->publish(clear_markers);
-        return;
-    }
-
-    // ── ۱. ساخت درخت جستجو ──────────────────────────────────────────────
-    pcl::search::KdTree<PointT>::Ptr tree(new pcl::search::KdTree<PointT>);
-    tree->setInputCloud(obstacle_cloud);
-
-    // ── ۲. Euclidean Cluster Extraction ───────────────────────────────────
-    std::vector<pcl::PointIndices> cluster_indices;
-    pcl::EuclideanClusterExtraction<PointT> ec;
-    ec.setClusterTolerance(cluster_tolerance_);
-    ec.setMinClusterSize(min_cluster_size_);
-    ec.setMaxClusterSize(max_cluster_size_);
-    ec.setSearchMethod(tree);
-    ec.setInputCloud(obstacle_cloud);
-    ec.extract(cluster_indices);
-
-    // ── ۳. ساخت MarkerArray و PoseArray ──────────────────────────────────
+    // آماده‌سازی خروجی‌ها
     visualization_msgs::msg::MarkerArray marker_array;
+    visualization_msgs::msg::Marker delete_all;
+    delete_all.header = header;   // stamp معتبر → نود ارزیاب فریم‌های بدون مانع را هم sync می‌کند
+    delete_all.action = visualization_msgs::msg::Marker::DELETEALL;
+    marker_array.markers.push_back(delete_all);
+
     geometry_msgs::msg::PoseArray pose_array;
     pose_array.header = header;
     pose_array.header.frame_id = target_frame_;
 
-    // پاک کردن markerهای قدیمی
-    visualization_msgs::msg::Marker delete_all;
-    delete_all.action = visualization_msgs::msg::Marker::DELETEALL;
-    marker_array.markers.push_back(delete_all);
+    geometry_msgs::msg::PoseArray board_poses, box_poses;
+    board_poses.header = pose_array.header;
+    box_poses.header   = pose_array.header;
 
-    // پالت رنگ برای موانع مختلف
-    const std::vector<std::tuple<float,float,float>> colors = {
-        {1.0f, 0.0f, 0.0f},  // قرمز
-        {0.0f, 1.0f, 0.0f},  // سبز
-        {0.0f, 0.0f, 1.0f},  // آبی
-        {1.0f, 1.0f, 0.0f},  // زرد
-        {1.0f, 0.0f, 1.0f},  // بنفش
-        {0.0f, 1.0f, 1.0f},  // فیروزه‌ای
-        {1.0f, 0.5f, 0.0f},  // نارنجی
-        {0.5f, 0.0f, 1.0f},  // بنفش تیره
-    };
+    // ── محاسبه dt از روی stamp هدر (همیشه، حتی برای ابر خالی) ───────────
+    const rclcpp::Time now(header.stamp);
+    double dt = 0.1;  // پیش‌فرض 10 Hz
+    if (has_last_stamp_) {
+        double d = (now - last_obstacle_stamp_).seconds();
+        if (d > 1e-4 && d < 1.0) dt = d;
+    }
+    last_obstacle_stamp_ = now;
+    has_last_stamp_ = true;
 
+    // ── اجرای pipeline تشخیص ─────────────────────────────────────────────
+    // ابر خالی reset نمی‌کند؛ trackها تا track_max_age فریم coast می‌کنند.
+    std::vector<TrackedObstacle> tracks;
+    try {
+        pcl::PointCloud<PointT>::Ptr in = obstacle_cloud;
+        if (!in) in.reset(new pcl::PointCloud<PointT>);
+        tracks = obstacle_detector_.detect(in, dt);
+    } catch (const std::exception& e) {
+        RCLCPP_ERROR(get_logger(), "[OBSTACLE] detect() failed: %s", e.what());
+        tracks.clear();
+    }
+
+    const auto& op = obstacle_detector_.params;
+    const int max_coast = std::max(1, op.track_max_age);
     int id = 0;
-    for (const auto& indices : cluster_indices)
+    int n_boards = 0, n_boxes = 0, n_other = 0, n_coasted = 0;
+    for (const auto& t : tracks)
     {
-        if (indices.indices.empty()) continue;
+        if (t.missed > max_coast) continue;   // فقط ترک‌های واقعاً مرده حذف می‌شوند
 
-        // استخراج ابر نقاط این کلاستر
-        pcl::PointCloud<PointT>::Ptr cluster(new pcl::PointCloud<PointT>);
-        for (int idx : indices.indices)
-            cluster->points.push_back(obstacle_cloud->points[idx]);
-
-        // محاسبه AABB (Axis-Aligned Bounding Box)
-        pcl::PointXYZ min_pt, max_pt;
-        pcl::getMinMax3D(*cluster, min_pt, max_pt);
-
-        double height = max_pt.z - min_pt.z;
-        double width_x = max_pt.x - min_pt.x;
-        double width_y = max_pt.y - min_pt.y;
-        double width = std::max(width_x, width_y);
-
-        // ── فیلتر دیوار ─────────────────────────────────────────────────
-        // ۱. اگر خیلی بلند باشد → دیوار/ساختمان
-        if (height > max_obstacle_height_) {
-            RCLCPP_DEBUG(get_logger(), "[OBSTACLE] Rejected: too tall (%.2f m)", height);
-            continue;
+        // ترک coasted: در این فریم دیده نشده → موقعیت را با سرعت پیش‌بینی کن
+        OrientedBox b = t.box;
+        const bool coasted = (t.missed > 0);
+        if (coasted) {
+            const double pred = t.missed * dt;
+            b.center.x() += t.velocity.x() * static_cast<float>(pred);
+            b.center.y() += t.velocity.y() * static_cast<float>(pred);
+            n_coasted++;
         }
 
-        // ۲. اگر ارتفاع خیلی بیشتر از عرض باشد → دیوار باریک
-        if (width > 0.05 && height / width > wall_aspect_ratio_) {
-            RCLCPP_DEBUG(get_logger(), "[OBSTACLE] Rejected: wall-like (h=%.2f, w=%.2f, ratio=%.1f)",
-                height, width, height/width);
-            continue;
+        Eigen::Quaternionf q(b.axes);
+
+        std::string ns, tag;
+        std_msgs::msg::ColorRGBA color;
+        shapeStyle(b, t.id, ns, color, tag);
+        if (coasted) { ns += "_coasted"; color.a *= 0.30f; }  // شفاف‌تر = تخمین
+
+        if      (b.shape_class == ShapeClass::BOARD) n_boards++;
+        else if (b.shape_class == ShapeClass::BOX)   n_boxes++;
+        else                                         n_other++;
+
+        // ── Marker: جعبه OBB ─────────────────────────────────────────────
+        visualization_msgs::msg::Marker box_mk;
+        box_mk.header = header;
+        box_mk.header.frame_id = target_frame_;
+        box_mk.ns = ns;
+        box_mk.id = id++;
+        box_mk.type = visualization_msgs::msg::Marker::CUBE;
+        box_mk.action = visualization_msgs::msg::Marker::ADD;
+        box_mk.pose.position.x = b.center.x();
+        box_mk.pose.position.y = b.center.y();
+        box_mk.pose.position.z = b.center.z();
+        box_mk.pose.orientation.x = q.x();
+        box_mk.pose.orientation.y = q.y();
+        box_mk.pose.orientation.z = q.z();
+        box_mk.pose.orientation.w = q.w();
+        box_mk.scale.x = std::max(0.05, static_cast<double>(b.dimensions.x()));
+        box_mk.scale.y = std::max(0.05, static_cast<double>(b.dimensions.y()));
+        box_mk.scale.z = std::max(0.05, static_cast<double>(b.dimensions.z()));
+        box_mk.color = color;
+        box_mk.lifetime = rclcpp::Duration::from_seconds(0.5);
+        marker_array.markers.push_back(box_mk);
+
+        // ── Marker: شناسه track + کلاس شکل ──────────────────────────────
+        visualization_msgs::msg::Marker text_mk;
+        text_mk.header = box_mk.header;
+        text_mk.ns = ns + "_ids";
+        text_mk.id = 1000 + t.id;
+        text_mk.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        text_mk.action = visualization_msgs::msg::Marker::ADD;
+        text_mk.pose.position.x = b.center.x();
+        text_mk.pose.position.y = b.center.y();
+        text_mk.pose.position.z = b.center.z() + b.dimensions.z() * 0.5f + 0.20;
+        text_mk.pose.orientation.w = 1.0;
+        text_mk.scale.z = 0.25;
+        text_mk.color = color; text_mk.color.a = 1.0f;
+        text_mk.text = tag + std::to_string(t.id);   // مثلاً "B3" یا "X7" یا "12"
+        text_mk.lifetime = rclcpp::Duration::from_seconds(0.5);
+        marker_array.markers.push_back(text_mk);
+
+        // ── Marker: فلش سرعت (فقط ترک‌های دیده‌شده) ─────────────────────
+        const double speed = t.velocity.norm();
+        if (!coasted && speed > 0.1) {
+            visualization_msgs::msg::Marker arrow_mk;
+            arrow_mk.header = box_mk.header;
+            arrow_mk.ns = "obstacle_velocity";
+            arrow_mk.id = 2000 + t.id;
+            arrow_mk.type = visualization_msgs::msg::Marker::ARROW;
+            arrow_mk.action = visualization_msgs::msg::Marker::ADD;
+            geometry_msgs::msg::Point p0, p1;
+            p0.x = b.center.x(); p0.y = b.center.y();
+            p0.z = b.center.z() + b.dimensions.z() * 0.5f;
+            p1.x = p0.x + t.velocity.x();
+            p1.y = p0.y + t.velocity.y();
+            p1.z = p0.z;
+            arrow_mk.points = {p0, p1};
+            arrow_mk.scale.x = 0.03; arrow_mk.scale.y = 0.06;
+            arrow_mk.color = color; arrow_mk.color.a = 1.0f;
+            arrow_mk.lifetime = rclcpp::Duration::from_seconds(0.3);
+            marker_array.markers.push_back(arrow_mk);
         }
 
-        // محاسبه مرکز
-        Eigen::Vector4f centroid;
-        pcl::compute3DCentroid(*cluster, centroid);
-
-        // انتخاب رنگ
-        auto [r, g, b] = colors[id % colors.size()];
-
-        // ── Marker: جعبه ۳D ──────────────────────────────────────────────
-        visualization_msgs::msg::Marker marker;
-        marker.header = header;
-        marker.header.frame_id = target_frame_;
-        marker.ns = "obstacles";
-        marker.id = id++;
-        marker.type = visualization_msgs::msg::Marker::CUBE;
-        marker.action = visualization_msgs::msg::Marker::ADD;
-        marker.pose.position.x = centroid[0];
-        marker.pose.position.y = centroid[1];
-        marker.pose.position.z = centroid[2];
-        marker.pose.orientation.w = 1.0;
-        marker.scale.x = std::max(0.05, double(max_pt.x - min_pt.x));
-        marker.scale.y = std::max(0.05, double(max_pt.y - min_pt.y));
-        marker.scale.z = std::max(0.05, double(max_pt.z - min_pt.z));
-        marker.color.a = 0.5;  // نیمه‌شفاف
-        marker.color.r = r;
-        marker.color.g = g;
-        marker.color.b = b;
-        marker.lifetime = rclcpp::Duration::from_seconds(0.5);
-
-        marker_array.markers.push_back(marker);
-
-        // ── Marker: نقطه مرکز ────────────────────────────────────────────
-        visualization_msgs::msg::Marker center_marker;
-        center_marker.header = marker.header;
-        center_marker.ns = "obstacle_centers";
-        center_marker.id = id + 1000;
-        center_marker.type = visualization_msgs::msg::Marker::SPHERE;
-        center_marker.action = visualization_msgs::msg::Marker::ADD;
-        center_marker.pose = marker.pose;
-        center_marker.scale.x = 0.15;
-        center_marker.scale.y = 0.15;
-        center_marker.scale.z = 0.15;
-        center_marker.color.a = 1.0;
-        center_marker.color.r = r;
-        center_marker.color.g = g;
-        center_marker.color.b = b;
-        center_marker.lifetime = rclcpp::Duration::from_seconds(0.5);
-        marker_array.markers.push_back(center_marker);
-
-        // ── PoseArray: مرکز مانع ─────────────────────────────────────────
+        // ── PoseArrayها (شامل coasted — تخمین محافظه‌کارانه برای کنترل) ─
         geometry_msgs::msg::Pose pose;
-        pose.position.x = centroid[0];
-        pose.position.y = centroid[1];
-        pose.position.z = centroid[2];
-        pose.orientation.w = 1.0;
+        pose.position.x = b.center.x();
+        pose.position.y = b.center.y();
+        pose.position.z = b.center.z();
+        pose.orientation.x = q.x();
+        pose.orientation.y = q.y();
+        pose.orientation.z = q.z();
+        pose.orientation.w = q.w();
         pose_array.poses.push_back(pose);
+        if (b.shape_class == ShapeClass::BOARD) board_poses.poses.push_back(pose);
+        if (b.shape_class == ShapeClass::BOX)   box_poses.poses.push_back(pose);
     }
 
     obstacle_markers_pub_->publish(marker_array);
     obstacle_poses_pub_->publish(pose_array);
+    board_poses_pub_->publish(board_poses);
+    box_poses_pub_->publish(box_poses);
 
-    RCLCPP_INFO(get_logger(), "[OBSTACLE] Clusters: %zu total, %d valid obstacles (walls filtered)",
-        cluster_indices.size(), id);
+    RCLCPP_INFO(get_logger(),
+        "[OBSTACLE] input: %zu pts | %d boards, %d boxes, %d other (%d coasted) (gate=%.2f m)",
+        obstacle_cloud ? obstacle_cloud->size() : size_t(0),
+        n_boards, n_boxes, n_other, n_coasted, op.tracking_gate);
 }
-
 
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  Helper Functions                                           ║
@@ -467,15 +853,58 @@ void GroundSegmentationFusionNode::detectObstacles(
 pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::transformCloud(
     const sensor_msgs::msg::PointCloud2& msg,
     const std::string& source_frame,
-    const std::string& target_frame)
+    const std::string& target_frame,
+    const rclcpp::Time& ref_stamp)
 {
     geometry_msgs::msg::TransformStamped tf;
-    try {
-        tf = tf_buffer_->lookupTransform(target_frame, source_frame, tf2::TimePointZero);
-    } catch (const tf2::TransformException& ex) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-            "TF failed (%s → %s): %s", source_frame.c_str(), target_frame.c_str(), ex.what());
-        return nullptr;
+    int path = 0;
+    const rclcpp::Time msg_stamp(msg.header.stamp);
+
+    // مسیر ۱ — جبران حرکت: ابر در لحظهٔ ثبت (msg_stamp) در فریم سنسور است؛
+    //   از طریق فریم ثابت (odom) به base_link در لحظهٔ مرجع (ref_stamp) برده می‌شود.
+    //   (sensor→base_link ساکن است؛ بدون فریم ثابت هیچ جبران حرکتی انجام نمی‌شود.)
+    if (use_motion_comp_ && !fixed_frame_.empty()) {
+        try {
+            tf = tf_buffer_->lookupTransform(
+                target_frame,  tf2_ros::fromRclcpp(ref_stamp),
+                source_frame,  tf2_ros::fromRclcpp(msg_stamp),
+                fixed_frame_,  tf2::durationFromSec(0.0));
+            path = 1;
+        } catch (const tf2::TransformException& ex) {
+            motion_comp_fallback_count_++;
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                "[TF] motion-comp unavailable via '%s' (%s -> %s, fallbacks=%ld): %s",
+                fixed_frame_.c_str(), source_frame.c_str(), target_frame.c_str(),
+                motion_comp_fallback_count_, ex.what());
+        }
+    }
+
+    // مسیر ۲ — TF ساکن در زمان مرجع (بدون بلاک)
+    if (path == 0) {
+        try {
+            tf = tf_buffer_->lookupTransform(target_frame, source_frame, ref_stamp);
+            path = 2;
+        } catch (const tf2::TransformException&) {}
+    }
+
+    // مسیر ۳ — آخرین TF موجود
+    if (path == 0) {
+        try {
+            tf = tf_buffer_->lookupTransform(target_frame, source_frame, tf2::TimePointZero);
+            path = 3;
+        } catch (const tf2::TransformException& ex) {
+            tf_drop_count_++;
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                "[TF] drop #%ld (%s -> %s): %s",
+                tf_drop_count_, source_frame.c_str(), target_frame.c_str(), ex.what());
+            return nullptr;
+        }
+    }
+
+    if (path == 3) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "[TF] fallback to latest TF for %s -> %s (ref=%.3f)",
+            source_frame.c_str(), target_frame.c_str(), ref_stamp.seconds());
     }
 
     sensor_msgs::msg::PointCloud2 transformed_msg;
@@ -495,6 +924,56 @@ pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::voxelDownsample(
     vg.setInputCloud(cloud);
     vg.setLeafSize(leaf_size, leaf_size, leaf_size);
     vg.filter(*out);
+    return out;
+}
+
+pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::cropByRange(
+    const pcl::PointCloud<PointT>::Ptr& cloud, double max_range)
+{
+    if (max_range <= 0.0 || cloud->empty()) return cloud;
+    auto out = std::make_shared<pcl::PointCloud<PointT>>();
+    out->reserve(cloud->size());
+    const double r2 = max_range * max_range;
+    for (const auto& p : cloud->points)
+    {
+        const double d2 = static_cast<double>(p.x) * p.x +
+                          static_cast<double>(p.y) * p.y;
+        if (d2 <= r2) out->points.push_back(p);
+    }
+    out->width  = out->points.size();
+    out->height = 1;
+    return out;
+}
+
+pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::cropByZMin(
+    const pcl::PointCloud<PointT>::Ptr& cloud, double z_min)
+{
+    if (z_min <= -999.0 || cloud->empty()) return cloud;
+    auto out = std::make_shared<pcl::PointCloud<PointT>>();
+    out->reserve(cloud->size());
+    for (const auto& p : cloud->points)
+        if (p.z >= z_min) out->points.push_back(p);
+    out->width  = out->points.size();
+    out->height = 1;
+    return out;
+}
+
+pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::applyPassThrough(
+    const pcl::PointCloud<PointT>::Ptr& cloud,
+    const std::string& field,
+    double min_val,
+    double max_val)
+{
+    if (cloud->empty()) return cloud;
+    auto before = cloud->size();
+    pcl::PointCloud<PointT>::Ptr out(new pcl::PointCloud<PointT>);
+    pcl::PassThrough<PointT> pass;
+    pass.setInputCloud(cloud);
+    pass.setFilterFieldName(field);
+    pass.setFilterLimits(min_val, max_val);
+    pass.filter(*out);
+    RCLCPP_INFO(get_logger(), "[FUSION] PassThrough %s [%.2f, %.2f]: %zu → %zu",
+        field.c_str(), min_val, max_val, before, out->size());
     return out;
 }
 

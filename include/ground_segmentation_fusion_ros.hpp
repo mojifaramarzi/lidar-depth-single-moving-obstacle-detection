@@ -3,15 +3,28 @@
 
 /******************************************************************************
  * Ground Segmentation + Obstacle Detection — Fusion Node
- * 
+ *  نسخهٔ ۲ لیدار + ۱ دوربین عمق
+ *
+ * سنسورها (طبق all_sensors_tf.launch.py):
+ *   لیدار ۱ → frame: airy1_link  (z=1.50, متمایل)   topic: /airy1/points
+ *   لیدار ۲ → frame: airy2_link  (z=0.00, نزدیک کف) topic: /airy2/points
+ *   دوربین عمق → frame: camera_depth_optical_frame   topic: /camera/camera/depth/color/points
+ *
+ * همهٔ ابرها با tf2 به target_frame (پیش‌فرض base_link) برده می‌شوند،
+ * داون‌سیемпل جداگانه، سپس ادغام و crop تا max_range، سپس سگمنت و detection.
+ *
  * الگوریتم‌ها: csf / gem / gpf
  * خروجی‌های obstacle:
- *   /obstacle_markers  ← جعبه‌های ۳D در RViz2
+ *   /obstacle_markers  ← جعبه‌های 3D (OBB) + شناسه track در RViz2
  *   /obstacle_poses    ← مرکز هر مانع
+ *
+ * Obstacle Detection:
+ *   فیلتر چگالی پلاری + Adaptive Euclidean Clustering + OBB + ردیابی
  ******************************************************************************/
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <tf2_ros/buffer.h>
@@ -19,13 +32,16 @@
 #include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/search/kdtree.h>
-#include <pcl/segmentation/extract_clusters.h>
-#include <pcl/common/common.h>
-#include <pcl/common/centroid.h>
+#include <pcl/filters/passthrough.h>
 #include <mutex>
+#include <deque>
+#include <algorithm>
+#include <cmath>
+#include <tf2/exceptions.h>
+#include <chrono>
 
 #include "ground_segmentation.hpp"
+#include "obstacle_detection.hpp"
 
 using PointT = pcl::PointXYZ;
 
@@ -92,23 +108,57 @@ public:
     GroundSegmentationFusionNode();
 
 private:
+    // شناسهٔ سنسورها (برای محافظت در برابر پردازش مجدد پیام تکراری)
+    enum class SensorId : int { LIDAR1 = 0, LIDAR2 = 1, DEPTH = 2, COUNT = 3 };
+
     std::unique_ptr<FusionAlgorithmPlugin> createPlugin(const std::string& name);
 
-    void lidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+    void lidar1Callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+    void lidar2Callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
     void depthCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
     void tryProcessFusion();
 
-    // ── Obstacle Detection ───────────────────────────────────────────────
+    // قبول/رد پیام بر اساس stamp + تشخیص پخش مجدد bag (--loop / replay)
+    bool acceptMessage(const rclcpp::Time& stamp,
+                       SensorId sensor,
+                       const std::string& frame_id);
+
     void detectObstacles(const pcl::PointCloud<PointT>::Ptr& obstacle_cloud,
                          const std_msgs::msg::Header& header);
 
+    void declareObstacleParameters();
+    void fetchObstacleParameters();
+
+    // تبدیل ابر به target_frame در زمان ref_stamp.
+    // اگر motion_compensation فعال باشد، از فریم ثابت (fixed_frame_، مثلاً odom)
+    // برای جبران حرکت ربات بین زمان ثبت ابر (msg.header.stamp) و ref_stamp
+    // استفاده می‌شود. sensor→base_link ساکن است و به‌تنهایی حرکت را جبران نمی‌کند.
     pcl::PointCloud<PointT>::Ptr transformCloud(
         const sensor_msgs::msg::PointCloud2& msg,
         const std::string& source_frame,
-        const std::string& target_frame);
+        const std::string& target_frame,
+        const rclcpp::Time& ref_stamp);
+
+    // نزدیک‌ترین پیام بافر به stamp مرجع
+    sensor_msgs::msg::PointCloud2::SharedPtr nearestMsg(
+        const std::deque<sensor_msgs::msg::PointCloud2::SharedPtr>& buf,
+        const rclcpp::Time& ref) const;
 
     pcl::PointCloud<PointT>::Ptr voxelDownsample(
         const pcl::PointCloud<PointT>::Ptr& cloud, double leaf_size);
+
+    pcl::PointCloud<PointT>::Ptr cropByRange(
+        const pcl::PointCloud<PointT>::Ptr& cloud, double max_range);
+
+    pcl::PointCloud<PointT>::Ptr cropByZMin(
+        const pcl::PointCloud<PointT>::Ptr& cloud, double z_min);
+
+    // PassThrough روی ابر فیوژن‌شده — یک فیلتر با فیلد و بازهٔ داده‌شده
+    pcl::PointCloud<PointT>::Ptr applyPassThrough(
+        const pcl::PointCloud<PointT>::Ptr& cloud,
+        const std::string& field,
+        double min_val,
+        double max_val);
 
     void publishCloud(
         const std_msgs::msg::Header& header,
@@ -118,7 +168,8 @@ private:
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar1_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar2_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr depth_sub_;
 
     std::unique_ptr<FusionAlgorithmPlugin> algorithm_;
@@ -131,24 +182,74 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr algo_ground_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr algo_obstacle_pub_;
 
-    // ← جدید
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_markers_pub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr obstacle_poses_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr board_poses_pub_;   // فقط صفحه‌ها
+    rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr box_poses_pub_;     // فقط جعبه‌ها
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr seg_runtime_pub_;  // runtime سگمنتاسیون [ms]
 
     // ── Parameters ───────────────────────────────────────────────────────
-    std::string lidar_topic_;
-    std::string depth_topic_;
-    std::string target_frame_;
+    std::string lidar1_topic_;     // پیش‌فرض: /airy1/points  (frame: airy1_link)
+    std::string lidar2_topic_;     // پیش‌فرض: /airy2/points  (frame: airy2_link)
+    std::string depth_topic_;      // پیش‌فرض: /camera/camera/depth/color/points
+    std::string target_frame_;     // پیش‌فرض: base_link (باید با فریم فایل‌های GT یکی باشد)
     double lidar_voxel_leaf_;
     double depth_voxel_leaf_;
-    double cluster_tolerance_;
-    int    min_cluster_size_;
-    int    max_cluster_size_;
-    double max_obstacle_height_;
-    double wall_aspect_ratio_;
+    double max_range_;             // [m] حذف نقاط دورتر از این (ROI)
+    double z_min_crop_;            // [m] حذف نقاط پایین‌تر از این (−1000 = غیرفعال)
+    bool   use_passthrough_;       // فیلتر ۱ (فعال/غیرفعال)
+    std::string passthrough_field_;// نام فیلد ۱ ("x" | "y" | "z")
+    double passthrough_min_;       // حد پایین بازهٔ ۱
+    double passthrough_max_;       // حد بالای بازهٔ ۱
+    bool   use_passthrough2_;      // فیلتر ۲
+    std::string passthrough2_field_;
+    double passthrough2_min_;
+    double passthrough2_max_;
+    bool   use_passthrough3_;      // فیلتر ۳
+    std::string passthrough3_field_;
+    double passthrough3_min_;
+    double passthrough3_max_;
+    double min_process_interval_;  // [s] حداقل فاصله بین دو پردازش (throttle)
 
-    sensor_msgs::msg::PointCloud2::SharedPtr latest_lidar_msg_;
-    sensor_msgs::msg::PointCloud2::SharedPtr latest_depth_msg_;
+    // ── Obstacle Detection ───────────────────────────────────────────────
+    ObstacleDetector obstacle_detector_;
+    rclcpp::Time last_obstacle_stamp_{0, 0, RCL_ROS_TIME};
+    bool has_last_stamp_ = false;
+
+    rclcpp::Time last_process_time_{0, 0, RCL_ROS_TIME};   // برای throttle
+    bool has_last_process_ = false;
+
+    // آخرین پیام هر سنسور + آخرین استamp پردازش‌شدهٔ آن سنسور
+    // (تا پیام‌های تکراری/قدیمی یک سنسور باعث پردازش مجدد همان داده نشوند؛
+    //  در صورت برگشت استamp (پخش مجدد bag) در acceptMessage ریست می‌شود)
+    // بافر کوچک per-sensor (به‌جای نگه‌داشتن فقط آخرین پیام)
+    static constexpr size_t kSensorBufSize = 10;
+    std::deque<sensor_msgs::msg::PointCloud2::SharedPtr> lidar1_buf_;
+    std::deque<sensor_msgs::msg::PointCloud2::SharedPtr> lidar2_buf_;
+    std::deque<sensor_msgs::msg::PointCloud2::SharedPtr> depth_buf_;
+
+    // stamp مرجع آخرین فریم پردازش‌شده (جلوگیری از پردازش دوبارهٔ همان فریم)
+    rclcpp::Time last_ref_stamp_{0, 0, RCL_ROS_TIME};
+    bool has_last_ref_ = false;
+
+    // جبران آفست ساعت دوربین [ms] (اگر stamp_doctor استفاده می‌شود: 0)
+    double depth_stamp_shift_ms_ = 0.0;
+
+    // جبران آفست ساعت لیدارها [ms] — مثل دوربین؛ مقدار = میزان عقب‌افتادگی
+    // ساعت آن سنسور نسبت به مرجع (با stamp_sync_check.py اندازه شود)
+    double lidar1_stamp_shift_ms_ = 0.0;
+    double lidar2_stamp_shift_ms_ = 0.0;
+
+    // جبران حرکت ربات با TF پیشرفته از طریق فریم ثابت
+    bool        use_motion_comp_ = false;
+    std::string fixed_frame_     = "odom";
+
+    long tf_drop_count_ = 0;             // فریم‌های قطره‌شده به علت TF
+    long motion_comp_fallback_count_ = 0; // دفعاتی که جبران حرکت در دسترس نبود
+    rclcpp::Time last_fused_stamp_[static_cast<int>(SensorId::COUNT)] = {
+        rclcpp::Time(0, 0, RCL_ROS_TIME),
+        rclcpp::Time(0, 0, RCL_ROS_TIME),
+        rclcpp::Time(0, 0, RCL_ROS_TIME)};
     std::mutex buffer_mutex_;
 };
 
