@@ -33,6 +33,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/filters/passthrough.h>
+#include <pcl/search/kdtree.h>
 #include <mutex>
 #include <deque>
 #include <algorithm>
@@ -160,6 +161,27 @@ private:
         double min_val,
         double max_val);
 
+    // ── تأیید obstacle دوربین با شواهد لیدار (پورت از نسخهٔ استاتیک) ──────
+    // در معماری raw-fusion این نسخه، منشأ سنسور نقاط obstacle بعد از
+    // segmentation مشخص نیست؛ این تابع با تطابق شعاعی هر نقطهٔ obstacle را
+    // به depth_ds یا ابرهای لیدار نسبت می‌دهد (اولویت با لیدار — نقاطی که
+    // در هم‌پوشانی هر دو سنسورند نیازی به تأیید ندارند).
+    void splitObstaclePointsBySource(
+        const pcl::PointCloud<PointT>::Ptr& obstacle,
+        const pcl::PointCloud<PointT>::Ptr& depth_cloud,
+        const pcl::PointCloud<PointT>::Ptr& lidar1_cloud,
+        const pcl::PointCloud<PointT>::Ptr& lidar2_cloud,
+        pcl::PointCloud<PointT>::Ptr& depth_obstacle,
+        pcl::PointCloud<PointT>::Ptr& lidar_obstacle);
+
+    // خوشه‌های obstacle با منشأ دوربین فقط وقتی قبول می‌شوند که حداقل
+    // depth_confirm_min_lidar_points_ نقطهٔ obstacle لیدار در شعاع
+    // depth_confirm_radius_xy_ (و محدودهٔ depth_confirm_max_dz_) مرکز
+    // خوشه وجود داشته باشد. مانع LiDAR-only همیشه معتبر می‌ماند.
+    pcl::PointCloud<PointT>::Ptr filterDepthObstaclesByLidar(
+        const pcl::PointCloud<PointT>::Ptr& depth_obstacles,
+        const pcl::PointCloud<PointT>::Ptr& lidar_obstacles);
+
     void publishCloud(
         const std_msgs::msg::Header& header,
         const pcl::PointCloud<PointT>::Ptr& cloud,
@@ -210,6 +232,15 @@ private:
     double passthrough3_min_;
     double passthrough3_max_;
     double min_process_interval_;  // [s] حداقل فاصله بین دو پردازش (throttle)
+
+    // ── تأیید obstacle دوربین با لیدار (پورت از نسخهٔ استاتیک) ───────────
+    bool   confirm_depth_with_lidar_   = true;
+    double depth_match_radius_         = 0.05;  // [m] شعاع نسبت‌دادن نقطهٔ obstacle به منشأ سنسور
+    double depth_cluster_tolerance_    = 0.25;  // [m] تلرانس خوشه‌بندی نقاط obstacle دوربین
+    int    depth_min_cluster_points_   = 3;     // حداقل نقاط یک خوشهٔ معتبر دوربین
+    double depth_confirm_radius_xy_    = 0.45;  // [m] شعاع تطابق XY (در حرکت بزرگ‌تر از استاتیک: 0.35)
+    double depth_confirm_max_dz_       = 0.30;  // [m] حداکثر اختلاف ارتفاع با شواهد لیدار
+    int    depth_confirm_min_lidar_points_ = 2; // حداقل نقاط لیدار برای تأیید یک خوشهٔ دوربین
 
     // ── Obstacle Detection ───────────────────────────────────────────────
     ObstacleDetector obstacle_detector_;

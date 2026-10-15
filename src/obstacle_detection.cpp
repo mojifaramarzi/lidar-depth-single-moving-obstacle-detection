@@ -1,6 +1,8 @@
 #include "obstacle_detection.hpp"
 #include <numeric>
 #include <iomanip>
+#include <iostream>
+#include <cstring>
 
 // ============================================================
 //  eps تطبیقی: رشد خطی با فاصله + سقف
@@ -45,9 +47,12 @@ pcl::PointCloud<PointT>::Ptr ObstacleDetector::polarDensityFilter(
 
     const int N = static_cast<int>(cloud->size());
     std::vector<int> ris(N, -1), tis(N, -1);
+    std::vector<double> rads(N, 0.0);   // شعاع ذخیره‌شده — hypot دوباره حساب نشود
     for (int i = 0; i < N; ++i)
     {
         if (!binOf(cloud->points[i], ris[i], tis[i])) continue;
+        rads[i] = std::hypot(static_cast<double>(cloud->points[i].x),
+                             static_cast<double>(cloud->points[i].y));
         long long key = (static_cast<long long>(ris[i]) << 21) ^ tis[i];
         bin_count[key]++;
     }
@@ -70,10 +75,8 @@ pcl::PointCloud<PointT>::Ptr ObstacleDetector::polarDensityFilter(
                 if (it != bin_count.end()) count += it->second;
             }
         }
-        // v2: آستانهٔ چگالی وابسته به فاصله — نقاط دور (مانع کم‌نقطه) راحت‌تر عبور می‌کنند
-        const double r_i = std::hypot(static_cast<double>(cloud->points[i].x),
-                                      static_cast<double>(cloud->points[i].y));
-        const int thr = (r_i >= params.polar_far_range)
+        // آستانهٔ چگالی وابسته به فاصله — نقاط دور (مانع کم‌نقطه) راحت‌تر عبور می‌کنند
+        const int thr = (rads[i] >= params.polar_far_range)
                             ? std::max(1, params.polar_min_points_far)
                             : params.polar_min_points;
         if (count >= thr)
@@ -154,6 +157,10 @@ std::vector<std::vector<int>> ObstacleDetector::adaptiveClustering(
 
 // ============================================================
 //  ۳. محاسبه OBB با PCA + تراز محور z با جاذبه
+//
+//  obb_yaw_from_2d=true: yaw از PCA دوبعدی روی تصویر xy نقاط — پایدار و
+//  مستقل از نویز tilt؛ مرکز جعبه بین فریم‌ها کمتر می‌پرد و برآورد سرعت
+//  تمیزتر می‌شود (مهم برای فیلتر حرکتی). false = رفتار قبلی.
 // ============================================================
 bool ObstacleDetector::computeOBB(const pcl::PointCloud<PointT>::Ptr& cloud,
                                   const std::vector<int>& indices,
@@ -170,7 +177,7 @@ bool ObstacleDetector::computeOBB(const pcl::PointCloud<PointT>::Ptr& cloud,
                                 cloud->points[idx].z);
     mean /= static_cast<float>(n);
 
-    // کوواریانس
+    // کوواریانس ۳بعدی (برای eigenvalues و مسیر قدیمی)
     Eigen::Matrix3f cov = Eigen::Matrix3f::Zero();
     for (int idx : indices)
     {
@@ -185,25 +192,48 @@ bool ObstacleDetector::computeOBB(const pcl::PointCloud<PointT>::Ptr& cloud,
     if (es.info() != Eigen::Success) return false;
     const Eigen::Matrix3f& V = es.eigenvectors();  // ستون‌ها صعودی اند
 
-    // انتخاب محوری که بیشترین |z| را دارد به‌عنوان محور عمودی
-    int zcol = 0;
-    float best = -1.0f;
-    for (int k = 0; k < 3; ++k)
-    {
-        float az = std::fabs(V(2, k));
-        if (az > best) { best = az; zcol = k; }
-    }
-    Eigen::Vector3f zax = V.col(zcol);
-    if (zax.z() < 0.0f) zax = -zax;
-
-    // ساخت قاب راست‌گرد با محور عمودی تراز با جاذبه
-    Eigen::Vector3f xax = Eigen::Vector3f::UnitZ().cross(zax);
-    if (xax.norm() < 1e-4f) xax = Eigen::Vector3f::UnitX();
-    xax.normalize();
-    Eigen::Vector3f yax = zax.cross(xax).normalized();
-
     Eigen::Matrix3f R;
-    R.col(0) = xax;  R.col(1) = yax;  R.col(2) = zax;
+    if (params.obb_yaw_from_2d)
+    {
+        // ── yaw پایدار از PCA دوبعدی روی xy ───────────────────────────────
+        Eigen::Matrix2f cov2 = Eigen::Matrix2f::Zero();
+        for (int idx : indices)
+        {
+            const float dx = cloud->points[idx].x - mean.x();
+            const float dy = cloud->points[idx].y - mean.y();
+            cov2(0,0) += dx*dx; cov2(0,1) += dx*dy;
+            cov2(1,0) += dx*dy; cov2(1,1) += dy*dy;
+        }
+        cov2 /= static_cast<float>(n);
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix2f> es2(cov2);
+        if (es2.info() != Eigen::Success) return false;
+        Eigen::Vector2f ex2 = es2.eigenvectors().col(1);  // بیشترین واریانس
+        Eigen::Vector3f xax(ex2.x(), ex2.y(), 0.0f);
+        if (xax.norm() < 1e-6f) xax = Eigen::Vector3f::UnitX();
+        xax.normalize();
+        Eigen::Vector3f zax = Eigen::Vector3f::UnitZ();
+        Eigen::Vector3f yax = zax.cross(xax).normalized();
+        R.col(0) = xax;  R.col(1) = yax;  R.col(2) = zax;
+    }
+    else
+    {
+        // ── مسیر قبلی: محور عمودی از PCA سه‌بعدی ──────────────────────────
+        int zcol = 0;
+        float best = -1.0f;
+        for (int k = 0; k < 3; ++k)
+        {
+            float az = std::fabs(V(2, k));
+            if (az > best) { best = az; zcol = k; }
+        }
+        Eigen::Vector3f zax = V.col(zcol);
+        if (zax.z() < 0.0f) zax = -zax;
+
+        Eigen::Vector3f xax = Eigen::Vector3f::UnitZ().cross(zax);
+        if (xax.norm() < 1e-4f) xax = Eigen::Vector3f::UnitX();
+        xax.normalize();
+        Eigen::Vector3f yax = zax.cross(xax).normalized();
+        R.col(0) = xax;  R.col(1) = yax;  R.col(2) = zax;
+    }
 
     // پروجکت روی محورها و یافتن min/max
     Eigen::Vector3f mn =  Eigen::Vector3f::Constant( std::numeric_limits<float>::max());
@@ -232,11 +262,6 @@ bool ObstacleDetector::computeOBB(const pcl::PointCloud<PointT>::Ptr& cloud,
 
 // ============================================================
 //  ۳.۵ تشخیص شکل: صفحه چوبی (BOARD) یا جعبه (BOX)
-//
-//  λ1 ≥ λ2 ≥ λ3  (واریانس روی محورهای اصلی PCA):
-//    planarity = (λ2 - λ3) / λ1    → نزدیک ۱ یعنی «صفحه»
-//  صفحه: planarity بالا + ضخامت (کوچک‌ترین بعد) کم + مساحت وجه کافی
-//  جعبه: هر سه بعد در بازه مجاز (نه صفحه نخست باشد)
 // ============================================================
 void ObstacleDetector::classifyShape(OrientedBox& box) const
 {
@@ -253,7 +278,7 @@ void ObstacleDetector::classifyShape(OrientedBox& box) const
                     static_cast<double>(box.dimensions.y()),
                     static_cast<double>(box.dimensions.z()) };
     std::sort(d, d + 3, std::greater<double>());
-    const double dmax     = d[0];
+    const double dmax      = d[0];
     const double thickness = d[2];
     const double face_area = d[0] * d[1];   // مساحت بزرگ‌ترین وجه
 
@@ -269,6 +294,87 @@ void ObstacleDetector::classifyShape(OrientedBox& box) const
     // ── جعبه‌مانند ─────────────────────────────────────────────────────────
     if (thickness >= params.box_min_dim && dmax <= params.box_max_dim)
         box.shape_class = ShapeClass::BOX;
+}
+
+// ============================================================
+//  ارتفاع مؤثر خوشه: برای اجسام مسطحِ نیمه‌بلعیده‌شده در زمین، ضخامت OBB
+//  فقط ضخامت لایهٔ نقاط بازمانده است؛ معیار درست «بیشترین ارتفاع نقطه از
+//  کف» است. صفحهٔ کف (اگر set شده) مقدم است، وگرنه floor_z.
+// ============================================================
+double ObstacleDetector::effectiveHeight(
+    const pcl::PointCloud<PointT>::Ptr& cloud,
+    const std::vector<int>& indices,
+    const OrientedBox& b) const
+{
+    if (!params.use_floor_height_gate)
+        return b.dimensions.z();
+
+    if (has_floor_plane_)
+    {
+        Eigen::Vector4f plane = floor_plane_;
+        if (plane[2] < 0.0f) plane = -plane;   // فاصلهٔ مثبت = بالای کف
+        float max_dist = -std::numeric_limits<float>::max();
+        for (int idx : indices)
+        {
+            const auto& p = cloud->points[idx];
+            const float dist = plane[0]*p.x + plane[1]*p.y +
+                               plane[2]*p.z + plane[3];
+            if (dist > max_dist) max_dist = dist;
+        }
+        return static_cast<double>(max_dist);
+    }
+
+    float max_z = -std::numeric_limits<float>::max();
+    for (int idx : indices)
+        max_z = std::max(max_z, cloud->points[idx].z);
+    return static_cast<double>(max_z) - params.floor_z;
+}
+
+// ============================================================
+//  گیت‌های ابعادی مشترک (مسیر اصلی + خروجی جراحی)
+//  پیش‌شرط: classifyShape قبلاً روی b اجرا شده باشد (معافیت BOARD از
+//  wall-flat به shape_class نیاز دارد). nullptr = PASS.
+// ============================================================
+const char* ObstacleDetector::dimensionalGate(const OrientedBox& b, double h) const
+{
+    const double dx   = b.dimensions.x();
+    const double dy   = b.dimensions.y();
+    const double w    = std::max(dx, dy);
+    const double wmin = std::min(dx, dy);
+    const double vol  = static_cast<double>(b.dimensions.prod());
+
+    // حداقل ارتفاع تطبیقی با فاصله (اگر فعال باشد)
+    double min_h = params.min_obstacle_height;
+    if (params.min_obstacle_height_far > 0.0 && params.height_far_range > 0.0)
+    {
+        const double t = std::min(1.0, std::max(0.0, b.range / params.height_far_range));
+        min_h = params.min_obstacle_height +
+                (params.min_obstacle_height_far - params.min_obstacle_height) * t;
+    }
+
+    if (h < min_h) return "h<min";
+    // self-filter مکانی: بلندِ بسیار نزدیک = ساختار خود ربات
+    if (params.self_filter_enable &&
+        b.range < params.self_filter_range && h > params.self_filter_height)
+        return "self-tall";
+    // wall-flat: صفحهٔ بزرگِ نازکِ بلند = قطعهٔ دیوار
+    //  [BUGFIX-3] صفحه‌ای که BOARD شناخته شده معاف است — قبلاً صفحهٔ چوبیِ
+    //  بزرگ (مانع هدف) به‌عنوان دیوار رد می‌شد و keep_boards_only با این
+    //  گیت ناسازگار بود.
+    if (params.wall_flat_enable && h >= params.wall_flat_h &&
+        w * h >= params.wall_flat_area && wmin <= params.wall_flat_thick)
+    {
+        const bool exempt = params.wall_flat_skip_boards &&
+                            params.enable_shape_classification &&
+                            b.shape_class == ShapeClass::BOARD;
+        if (!exempt) return "wall-flat";
+    }
+    if (h > params.max_obstacle_height)  return "h>max";
+    if (w > params.max_obstacle_width)   return "w>max";
+    if (vol > params.max_obstacle_volume) return "v>max";
+    if (wmin > params.wall_min_width &&
+        w > 0.05 && h / w > params.wall_aspect_ratio) return "wall";
+    return nullptr;
 }
 
 // ============================================================
@@ -305,8 +411,6 @@ static bool fitVerticalPlane(const pcl::PointCloud<PointT>::Ptr& cloud,
 }
 
 // ── کلاسترینگِ ریزِ زیرمجموعه: مانعِ چگال از پراکندگیِ دیوار جدا می‌شود ──
-// eps ریز → نقاطِ چگالِ مانع (voxel 0.05) یکپارچه می‌مانند؛ پراکندگیِ
-// دیوار (فاصلهٔ 0.15-0.3 بین نقاط) به تکه‌های کوچک می‌شکند و حذف می‌شود.
 static std::vector<std::vector<int>> fineClusterPoints(
     const pcl::PointCloud<PointT>::Ptr& cloud,
     const std::vector<int>& indices,
@@ -349,31 +453,134 @@ static std::vector<std::vector<int>> fineClusterPoints(
 }
 
 // ============================================================
-//  pipeline + self-filter مکانی + دیباگ [CL]
+//  لایه‌برداری صفحهٔ عمودی غالب (دیوار)
+//
+//  در هر تکرار: PCA روی نقاط باقی‌مانده → کوچک‌ترین بردار ویژه = نرمال
+//  صفحه. اگر نرمال تقریباً افقی بود (صفحهٔ عمودی)، یک refit روی inlierها
+//  انجام می‌شود و صفحه فقط وقتی حذف می‌شود که «به‌اندازهٔ دیوار» باشد:
+//  تعداد/سهم inlier کافی + گسترهٔ افقی ≥ wall_remove_min_width + گسترهٔ
+//  قائم ≥ wall_remove_min_height. این دو گستره باعث می‌شوند وجهِ صافِ خود
+//  مانع (مثل صفحهٔ چوبی کوچک) اشتباهی حذف نشود.
 // ============================================================
-static constexpr double SELF_FILTER_RANGE  = 1.0;   // [m]
-static constexpr double SELF_FILTER_HEIGHT = 0.8;   // [m]
+std::vector<int> ObstacleDetector::peelWallPlanes(
+    const pcl::PointCloud<PointT>::Ptr& cloud,
+    const std::vector<int>& indices) const
+{
+    std::vector<int> remaining = indices;
+    const double max_nz = std::sin(params.wall_remove_max_tilt_deg * M_PI / 180.0);
 
-// ── wall-flat: قطعهٔ دیوار = صفحهٔ بزرگِ نازکِ بلند ──────────────
-// اگر پوشش زون دور افتاد → WALL_FLAT_ENABLE را false کنید
-static constexpr bool   WALL_FLAT_ENABLE = true;
-static constexpr double WALL_FLAT_H      = 0.8;   // [m] حداقل ارتفاع
-static constexpr double WALL_FLAT_AREA   = 1.5;   // [m2] حداقل مساحتٔ صفحه w*h
-static constexpr double WALL_FLAT_THICK  = 0.25;  // [m] حداکثر ضخامت wmin
+    for (int iter = 0; iter < params.wall_remove_max_planes; ++iter)
+    {
+        if (static_cast<int>(remaining.size()) < params.wall_remove_min_inliers) break;
 
-// ── جراحی خوشهٔ ادغام‌شده: کلاسترینگِ ریز (تفکیک مانعِ چگال از پراکندگیِ دیوار) ──
-static constexpr bool   SURGERY_ENABLE     = true;
-static constexpr double SURGERY_MIN_RANGE  = 1.2;   // [m] فقط خوشه‌های دور (بلوب نزدیک → self-tall)
-static constexpr double SURGERY_H          = 0.7;   // [m] خوشه با ارتفاع ≥ این → کاندیدا
-static constexpr double SURGERY_VOL        = 1.5;   // [m3] و حجم ≥ این
-static constexpr double SURGERY_FINE_EPS   = 0.12;  // [m] نیم‌قطرِ ریزِ کلاسترینگِ داخلی (تلاش اول)
-static constexpr double SURGERY_FINE_EPS2  = 0.08;  // [m] تلاش دوم اگر خوشه نشکست
-static constexpr double SURGERY_Z_FLOOR    = 0.06;  // [m] حذف باندِ تماس با زمین (پلِ دیوار-مانع)
-static constexpr double SURGERY_Z_SPLIT    = 0.6;   // [m] باندِ بالا = فقط دیوار (مانع کوتاه‌تر است)
-static constexpr double SURGERY_PLANE_TOL2 = 0.12;  // [m] نیم‌باندِ حذفِ نقاطِ نزدیک به صفحهٔ برآوردشده
-static constexpr double SURGERY_MAX_VOL    = 0.8;   // [m3] سقفِ حجمِ مخصوصِ خروجی جراحی (دیوارِ ورقه‌ای v≈1.3 رد)
-static constexpr int    SURGERY_MIN_REMAIN = 30;    // حداقل نقاطِ زیرخوشه برای پذیرش
+        auto fitPlane = [&](const std::vector<int>& pts,
+                            Eigen::Vector3f& n, Eigen::Vector3f& q) -> bool {
+            if (pts.size() < 20) return false;
+            q = Eigen::Vector3f::Zero();
+            for (int idx : pts)
+                q += Eigen::Vector3f(cloud->points[idx].x, cloud->points[idx].y, cloud->points[idx].z);
+            q /= static_cast<float>(pts.size());
+            Eigen::Matrix3f cov = Eigen::Matrix3f::Zero();
+            for (int idx : pts) {
+                Eigen::Vector3f v = Eigen::Vector3f(cloud->points[idx].x,
+                                                    cloud->points[idx].y,
+                                                    cloud->points[idx].z) - q;
+                cov += v * v.transpose();
+            }
+            cov /= static_cast<float>(pts.size());
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> es(cov);
+            if (es.info() != Eigen::Success) return false;
+            n = es.eigenvectors().col(0);
+            return true;
+        };
 
+        Eigen::Vector3f n, q;
+        if (!fitPlane(remaining, n, q)) {
+            std::cout << "[WALL-PEEL] break: PCA fit failed (n=" << remaining.size() << ")" << std::endl;
+            break;
+        }
+        if (std::fabs(n.z()) > max_nz) {   // صفحهٔ عمودی نیست (کف/سقف/شیب‌دار)
+            std::cout << "[WALL-PEEL] break: plane not vertical (|n.z|=" << std::fabs(n.z())
+                      << " > " << max_nz << ")" << std::endl;
+            break;
+        }
+
+        // inlierهای صفحه + refit یک‌باره روی inlierها (نقاط مانع، صفحه را منحرف می‌کنند)
+        auto collectInliers = [&](const Eigen::Vector3f& nn, const Eigen::Vector3f& qq) {
+            std::vector<int> inl;
+            inl.reserve(remaining.size());
+            for (int idx : remaining) {
+                const auto& p = cloud->points[idx];
+                const float d = std::fabs(
+                    (Eigen::Vector3f(p.x, p.y, p.z) - qq).dot(nn));
+                if (d < static_cast<float>(params.wall_remove_tol)) inl.push_back(idx);
+            }
+            return inl;
+        };
+        std::vector<int> inliers = collectInliers(n, q);
+        if (inliers.size() >= 20) {
+            Eigen::Vector3f n2, q2;
+            if (fitPlane(inliers, n2, q2) && std::fabs(n2.z()) <= max_nz) {
+                auto inliers2 = collectInliers(n2, q2);
+                if (inliers2.size() >= inliers.size()) { n = n2; q = q2; inliers = std::move(inliers2); }
+            }
+        }
+
+        if (static_cast<int>(inliers.size()) < params.wall_remove_min_inliers) {
+            std::cout << "[WALL-PEEL] break: inliers=" << inliers.size()
+                      << " < min_inliers=" << params.wall_remove_min_inliers
+                      << " (tol=" << params.wall_remove_tol << " — با leaf وکسل بزرگ‌ترش کن)" << std::endl;
+            break;
+        }
+        if (static_cast<double>(inliers.size()) <
+            params.wall_remove_min_ratio * static_cast<double>(remaining.size())) {
+            std::cout << "[WALL-PEEL] break: inlier ratio="
+                      << static_cast<double>(inliers.size()) / static_cast<double>(remaining.size())
+                      << " < " << params.wall_remove_min_ratio
+                      << " (tol=" << params.wall_remove_tol << " — با leaf وکسل بزرگ‌ترش کن)" << std::endl;
+            break;
+        }
+
+        // گسترهٔ درون‌صفحه‌ای: u = جهت افقی در صفحه، v = جهت قائم (z)
+        Eigen::Vector3f u = Eigen::Vector3f::UnitZ().cross(n);
+        if (u.norm() < 1e-6f) break;
+        u.normalize();
+        float umin =  std::numeric_limits<float>::max(), umax = -umin;
+        float zmin =  std::numeric_limits<float>::max(), zmax = -zmin;
+        for (int idx : inliers) {
+            const auto& p = cloud->points[idx];
+            const float pu = (Eigen::Vector3f(p.x, p.y, p.z) - q).dot(u);
+            umin = std::min(umin, pu); umax = std::max(umax, pu);
+            zmin = std::min(zmin, p.z); zmax = std::max(zmax, p.z);
+        }
+        const double extent_u = static_cast<double>(umax - umin);
+        const double extent_z = static_cast<double>(zmax - zmin);
+        if (extent_u < params.wall_remove_min_width ||
+            extent_z < params.wall_remove_min_height)
+        {
+            std::cout << "[WALL-PEEL] plane too small (w=" << extent_u
+                      << " h=" << extent_z << ") — keeping (obstacle face?)" << std::endl;
+            break;   // صفحهٔ کوچک = احتمالاً وجه خود مانع → توقف
+        }
+
+        // حذف inlierها
+        std::vector<char> is_inlier(cloud->size(), 0);
+        for (int idx : inliers) is_inlier[idx] = 1;
+        std::vector<int> next;
+        next.reserve(remaining.size() - inliers.size());
+        for (int idx : remaining) if (!is_inlier[idx]) next.push_back(idx);
+
+        std::cout << "[WALL-PEEL] removed plane: inliers=" << inliers.size()
+                  << "/" << remaining.size() << " w=" << extent_u << " h=" << extent_z
+                  << " -> remain=" << next.size() << std::endl;
+        remaining = std::move(next);
+    }
+    return remaining;
+}
+
+// ============================================================
+//  pipeline کامل تشخیص
+// ============================================================
 std::vector<TrackedObstacle> ObstacleDetector::detect(
     const pcl::PointCloud<PointT>::Ptr& obstacle_cloud,
     double dt)
@@ -381,6 +588,7 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
     int c_in    = obstacle_cloud ? static_cast<int>(obstacle_cloud->size()) : 0;
     int c_polar = 0, c_clusters = 0, c_obb = 0, c_dims = 0, c_final = 0;
 
+    // ابر خالی reset نمی‌کند؛ ترک‌ها تا track_max_age فریم coast می‌کنند
     if (!obstacle_cloud || obstacle_cloud->empty()) {
         if (params.enable_tracking) return updateTracks({}, dt);
         return {};
@@ -410,53 +618,85 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
         if (!computeOBB(cloud, c, b)) continue;
         c_obb++;
 
-        const double h    = b.dimensions.z();
-        const double dx   = b.dimensions.x();
-        const double dy   = b.dimensions.y();
-        const double w    = std::max(dx, dy);
-        const double wmin = std::min(dx, dy);
-        const double vol  = static_cast<double>(b.dimensions.prod());
+        // [FIX] تشخیص شکل قبل از گیت‌ها — معافیت BOARD از wall-flat به آن نیاز دارد
+        if (params.enable_shape_classification)
+            classifyShape(b);
+
+        const double h = effectiveHeight(cloud, c, b);   // [FIX-9] ارتفاع نسبت به کف
+        const double vol = static_cast<double>(b.dimensions.prod());
 
         // ── جراحی خوشهٔ ادغام‌شده ──
-        if (SURGERY_ENABLE && b.range >= SURGERY_MIN_RANGE &&
-            h >= SURGERY_H && vol >= SURGERY_VOL)
+        // تریگر اصلی: خوشهٔ بزرگ/بلند در برد کافی. تریگر نجات: خوشه‌ای که
+        // به‌خاطر «دیوارگونه» بودن در گیت‌های ابعادی رد می‌شود — احتمالاً
+        // دیوار با مانع چسبیده است و با لایه‌برداری صفحهٔ دیوار نجات می‌یابد.
+        // (self-tall عمداً نجات نمی‌یابد: ساختار خود ربات است.)
+        const char* why_early = dimensionalGate(b, h);
+        const bool wallish_fail = why_early &&
+            (std::strcmp(why_early, "wall") == 0 ||
+             std::strcmp(why_early, "wall-flat") == 0 ||
+             std::strcmp(why_early, "h>max") == 0 ||
+             std::strcmp(why_early, "w>max") == 0 ||
+             std::strcmp(why_early, "v>max") == 0);
+        const bool surgery_trigger = params.surgery_enable &&
+            b.range >= params.surgery_min_range &&
+            h >= params.surgery_h && vol >= params.surgery_vol;
+        const bool rescue_trigger  = params.wall_remove_enable && wallish_fail;
+
+        if (surgery_trigger || rescue_trigger)
         {
+            // ۰) لایه‌برداری صفحهٔ عمودی غالب (دیوار) — قبل از هر تفکیکی.
+            //    اگر چیزی نماند (خوشه = دیوار خالص)، مستقیم رد می‌شود.
+            const std::vector<int> work = params.wall_remove_enable
+                ? peelWallPlanes(cloud, c) : c;
+            if (rescue_trigger)
+                std::cout << "[RESCUE] wallish cluster (" << why_early << ") r="
+                          << std::fixed << std::setprecision(2) << b.range
+                          << " h=" << h << " n=" << c.size()
+                          << " -> after peel=" << work.size() << std::endl;
+            if (static_cast<int>(work.size()) < params.surgery_min_remain)
+            {
+                std::cout << "[SURGERY] nothing left after wall peel (pure wall)"
+                          << std::endl;
+                continue;
+            }
+            // [FIX-7] eps ریز تطبیقی با فاصله — مانع دور با eps ثابت می‌شکست
+            double fine_eps1 = params.surgery_fine_eps;
+            double fine_eps2 = params.surgery_fine_eps2;
+            if (params.surgery_adaptive_eps) {
+                const double adaptive = 0.6 * epsForRange(b.range);
+                fine_eps1 = std::max(fine_eps1, adaptive);
+                fine_eps2 = std::max(fine_eps2, 0.6 * adaptive);
+            }
+
             // ۱) حذف باندِ تماس با زمین — پلِ اصلی اتصالِ دیوار-به-مانع
             std::vector<int> lifted;
-            lifted.reserve(c.size());
-            for (int idx : c)
-                if (cloud->points[idx].z >= SURGERY_Z_FLOOR)
+            lifted.reserve(work.size());
+            for (int idx : work)
+                if (cloud->points[idx].z >= params.surgery_z_floor)
                     lifted.push_back(idx);
-            const bool use_lifted = lifted.size() >= static_cast<size_t>(SURGERY_MIN_REMAIN);
+            const bool use_lifted = lifted.size() >= static_cast<size_t>(params.surgery_min_remain);
 
             auto trySubs = [&](const std::vector<int>& src, double eps, const char* tag) -> int {
-                const auto subs = fineClusterPoints(cloud, src, eps, SURGERY_MIN_REMAIN);
+                const auto subs = fineClusterPoints(cloud, src, eps, params.surgery_min_remain);
                 std::cout << "[SURGERY] r=" << std::fixed << std::setprecision(2) << b.range
-                          << " h=" << h << " v=" << vol << " n=" << c.size()
+                          << " h=" << h << " v=" << vol << " n=" << src.size()
                           << " " << tag << " eps=" << eps << " subs=" << subs.size() << std::endl;
                 int kept = 0;
                 for (const auto& sub : subs)
                 {
                     OrientedBox nb;
                     if (!computeOBB(cloud, sub, nb)) continue;
-                    const double h2    = nb.dimensions.z();
-                    const double w2    = std::max(nb.dimensions.x(), nb.dimensions.y());
-                    const double wmin2 = std::min(nb.dimensions.x(), nb.dimensions.y());
-                    const double v2    = static_cast<double>(nb.dimensions.prod());
-                    const char* why2 = nullptr;
-                    if      (h2 < params.min_obstacle_height)  why2 = "h<min";
-                    else if (nb.range < SELF_FILTER_RANGE && h2 > SELF_FILTER_HEIGHT) why2 = "self-tall";
-                    else if (h2 > params.max_obstacle_height)  why2 = "h>max";
-                    else if (w2 > params.max_obstacle_width)   why2 = "w>max";
-                    else if (v2 > params.max_obstacle_volume)  why2 = "v>max";
-                    else if (v2 > SURGERY_MAX_VOL)             why2 = "v>surg";
-                    else if (wmin2 > params.wall_min_width && w2 > 0.05 &&
-                             h2 / w2 > params.wall_aspect_ratio) why2 = "wall";
+                    if (params.enable_shape_classification) classifyShape(nb);
+                    const double h2 = effectiveHeight(cloud, sub, nb);
+                    const double v2 = static_cast<double>(nb.dimensions.prod());
+                    // [FIX] همان گیت‌های مسیر اصلی (شامل wall-flat با معافیت BOARD)
+                    const char* why2 = dimensionalGate(nb, h2);
+                    if (!why2 && v2 > params.surgery_max_vol) why2 = "v>surg";
                     std::cout << "[SURGERY]   -> r=" << nb.range << " h=" << h2
-                              << " w=" << w2 << " v=" << v2 << " n=" << nb.point_count
+                              << " w=" << std::max(nb.dimensions.x(), nb.dimensions.y())
+                              << " v=" << v2 << " n=" << nb.point_count
                               << (why2 ? (" FAIL:" + std::string(why2)) : " KEEP") << std::endl;
                     if (why2) continue;
-                    if (params.enable_shape_classification) classifyShape(nb);
                     bool keep2 = true;
                     if (params.keep_boards_only && nb.shape_class != ShapeClass::BOARD) keep2 = false;
                     if (params.keep_boxes_only  && nb.shape_class != ShapeClass::BOX)   keep2 = false;
@@ -467,8 +707,8 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
 
             // ۲) کلاسترینگِ ریز با eps بازگشتی
             int kept = 0;
-            for (double eps : {SURGERY_FINE_EPS, SURGERY_FINE_EPS2}) {
-                kept = trySubs(use_lifted ? lifted : c, eps, use_lifted ? "zband" : "raw");
+            for (double eps : {fine_eps1, fine_eps2}) {
+                kept = trySubs(use_lifted ? lifted : work, eps, use_lifted ? "zband" : "raw");
                 if (kept > 0) break;
             }
 
@@ -476,53 +716,57 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
             if (kept == 0)
             {
                 std::vector<int> high;
-                for (int idx : c)
-                    if (cloud->points[idx].z >= SURGERY_Z_SPLIT)
+                for (int idx : work)
+                    if (cloud->points[idx].z >= params.surgery_z_split)
                         high.push_back(idx);
                 Eigen::Vector3f pn, pq;
                 if (high.size() >= 40 && fitVerticalPlane(cloud, high, pn, pq)) {
                     std::vector<int> protrusion;
-                    protrusion.reserve(c.size());
-                    for (int idx : c) {
+                    protrusion.reserve(work.size());
+                    for (int idx : work) {
                         const auto& pt = cloud->points[idx];
                         const float d = std::fabs(
                             (Eigen::Vector3f(pt.x, pt.y, pt.z) - pq).dot(pn));
-                        if (d >= static_cast<float>(SURGERY_PLANE_TOL2))
+                        if (d >= static_cast<float>(params.surgery_plane_tol2))
                             protrusion.push_back(idx);
                     }
                     std::cout << "[SURGERY] plane-cut high=" << high.size()
                               << " -> protrusion=" << protrusion.size() << std::endl;
-                    if (protrusion.size() >= static_cast<size_t>(SURGERY_MIN_REMAIN))
-                        kept = trySubs(protrusion, SURGERY_FINE_EPS, "plane");
+                    if (protrusion.size() >= static_cast<size_t>(params.surgery_min_remain))
+                        kept = trySubs(protrusion, fine_eps1, "plane");
                 }
             }
-            (void)kept;
+
+            // [FIX-8] fallback: اگر تفکیک شکست خورد ولی خوشهٔ اصلی خودش از
+            // گیت‌های ابعادی می‌گذرد، نگهش دار — حذف سکوت‌آمیز قبلی علت
+            // اصلی ناپدید شدن جعبه در بخشی از فریم‌ها بود.
+            if (kept == 0 && params.surgery_fallback_keep) {
+                const char* why_main = dimensionalGate(b, h);
+                if (!why_main) {
+                    bool keep_main = true;
+                    if (params.keep_boards_only && b.shape_class != ShapeClass::BOARD) keep_main = false;
+                    if (params.keep_boxes_only  && b.shape_class != ShapeClass::BOX)   keep_main = false;
+                    if (keep_main) {
+                        std::cout << "[SURGERY] fallback: keeping original cluster (r="
+                                  << b.range << " h=" << h << ")" << std::endl;
+                        boxes.push_back(b); c_dims++; c_final++;
+                    }
+                }
+            }
             continue;   // خوشهٔ ادغامِ اصلی مصرف شد
         }
 
-        const char* why = nullptr;
-        if (h < params.min_obstacle_height)  why = "h<min";
-        // self-filter مکانی: بلندِ بسیار نزدیک = ساختار خود ربات
-        else if (b.range < SELF_FILTER_RANGE && h > SELF_FILTER_HEIGHT)
-            why = "self-tall";
-        // wall-flat: صفحهٔ بزرگِ نازکِ بلند = قطعهٔ دیوار
-        else if (WALL_FLAT_ENABLE && h >= WALL_FLAT_H &&
-                 w * h >= WALL_FLAT_AREA && wmin <= WALL_FLAT_THICK)
-            why = "wall-flat";
-        else if (h > params.max_obstacle_height)  why = "h>max";
-        else if (w > params.max_obstacle_width)   why = "w>max";
-        else if (vol > params.max_obstacle_volume) why = "v>max";
-        else if (wmin > params.wall_min_width &&
-                 w > 0.05 && h / w > params.wall_aspect_ratio) why = "wall";
+        // ── گیت‌های ابعادی مسیر اصلی ──
+        const char* why = why_early;
 
-        if (params.enable_shape_classification)
-            classifyShape(b);
         const char shp = (b.shape_class == ShapeClass::BOARD) ? 'B' :
                          (b.shape_class == ShapeClass::BOX)   ? 'X' : '-';
 
         if (c_obb <= 6)
             std::cout << "[CL] r=" << std::fixed << std::setprecision(2) << b.range
-                      << " h=" << h << " w=" << w << " wmin=" << wmin
+                      << " h=" << h
+                      << " w=" << std::max(b.dimensions.x(), b.dimensions.y())
+                      << " wmin=" << std::min(b.dimensions.x(), b.dimensions.y())
                       << " v=" << vol << " n=" << b.point_count
                       << " " << shp
                       << (why ? (" FAIL:" + std::string(why)) : " PASS")
@@ -568,15 +812,12 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
 
 // ============================================================
 //  ردیابی + فیلتر مبتنی بر حرکت (self / rear)
-//  فقط روی خروجی اعمال می‌شود؛ state داخلی ترک‌ها سالم می‌ماند.
+//
+//  [BUGFIX-1] فیلتر حرکتی و min_track_hits فقط روی «کپی خروجی» اعمال
+//  می‌شوند؛ tracks_ (state داخلی) دست‌نخورده می‌ماند. قبلاً tracks_ خود
+//  جایگزین می‌شد و ترک‌های فیلترشده برای همیشه حذف می‌شدند → ظهور/محو
+//  چرخه‌ای با ID جدید (flicker) و رشد بی‌نهایت شمارنده ID.
 // ============================================================
-namespace {
-constexpr double MOT_SCENE_VMIN  = 0.25;  // صحنه «در حال حرکت»: میانهٔ |v| ترک‌ها > این
-constexpr double MOT_SELF_VMAX   = 0.20;  // |v| زیر این در حال حرکت = نصب‌شده روی ربات
-constexpr double MOT_REAR_RVMIN  = 0.15;  // سرعت شعاعیِ مثبتِ بیشتر = پشت ربات
-constexpr int    MOT_MIN_AGE     = 3;     // ترک‌های جوان‌تر (EMA نرسیده) فیلتر نمی‌شوند
-}
-
 std::vector<TrackedObstacle> ObstacleDetector::updateTracks(
     const std::vector<OrientedBox>& boxes, double dt)
 {
@@ -588,17 +829,24 @@ std::vector<TrackedObstacle> ObstacleDetector::updateTracks(
     std::vector<Cand> cands;
     for (size_t t = 0; t < nt; ++t)
     {
-        const double span = dt * static_cast<double>(tracks_[t].missed + 1);
-        const double px = tracks_[t].box.center.x() + tracks_[t].velocity.x() * span;
-        const double py = tracks_[t].box.center.y() + tracks_[t].velocity.y() * span;
         for (size_t b = 0; b < nb; ++b)
         {
-            const double d_stale = std::hypot(
-                boxes[b].center.x() - tracks_[t].box.center.x(),
-                boxes[b].center.y() - tracks_[t].box.center.y());
-            const double d_pred = std::hypot(boxes[b].center.x() - px,
-                                             boxes[b].center.y() - py);
-            const double d = std::min(d_stale, d_pred);
+            // [BUGFIX-2] قبلاً min(d_stale, d_pred) بود — ناحیهٔ قبول مؤثر را
+            // دوبرابر می‌کرد (جعبه نزدیک موقعیت قدیمی *یا* پیش‌بینی‌شده) و
+            // در صحنهٔ شلوغ ID-switch می‌داد. حالا: اگر سرعت معتبر است فقط
+            // موقعیت پیش‌بینی‌شده معیار است؛ وگرنه موقعیت فعلی.
+            const bool vel_ok = tracks_[t].vel_samples >= 2;
+            double d;
+            if (vel_ok) {
+                const double span = dt * static_cast<double>(tracks_[t].missed + 1);
+                const double px = tracks_[t].box.center.x() + tracks_[t].velocity.x() * span;
+                const double py = tracks_[t].box.center.y() + tracks_[t].velocity.y() * span;
+                d = std::hypot(boxes[b].center.x() - px,
+                               boxes[b].center.y() - py);
+            } else {
+                d = std::hypot(boxes[b].center.x() - tracks_[t].box.center.x(),
+                               boxes[b].center.y() - tracks_[t].box.center.y());
+            }
             if (d < params.tracking_gate) cands.push_back({d, t, b});
         }
     }
@@ -620,7 +868,13 @@ std::vector<TrackedObstacle> ObstacleDetector::updateTracks(
             Eigen::Vector2f v(
                 static_cast<float>((boxes[c.b].center.x() - tr.box.center.x()) / span),
                 static_cast<float>((boxes[c.b].center.y() - tr.box.center.y()) / span));
-            new_vel[c.t] = tr.velocity * 0.7f + v * 0.3f;  // EMA هموارسازی
+            // [FIX-5] اولین نمونهٔ سرعت بدون damping مقداردهی می‌شود؛
+            // قبلاً EMA از صفر شروع می‌شد و در age=mot_min_age هنوز ~۳۴٪
+            // کمتر از مقدار واقعی بود → تشخیص «صحنه متحرک» دیر/ناپایدار.
+            if (tr.vel_samples == 0)
+                new_vel[c.t] = v;
+            else
+                new_vel[c.t] = tr.velocity * 0.7f + v * 0.3f;  // EMA هموارسازی
             has_vel[c.t] = 1;
         }
         tr.box    = boxes[c.b];
@@ -629,7 +883,10 @@ std::vector<TrackedObstacle> ObstacleDetector::updateTracks(
     }
 
     for (size_t t = 0; t < nt; ++t)
-        if (track_matched[t] && has_vel[t]) tracks_[t].velocity = new_vel[t];
+        if (track_matched[t] && has_vel[t]) {
+            tracks_[t].velocity = new_vel[t];
+            tracks_[t].vel_samples++;
+        }
 
     for (size_t b = 0; b < nb; ++b)
     {
@@ -651,13 +908,12 @@ std::vector<TrackedObstacle> ObstacleDetector::updateTracks(
     }
     tracks_.swap(active);
 
-    // ── فیلتر مبتنی بر حرکت (فقط خروجی؛ حذف از انتشار) ─────────────
-    // برآورد حرکتِ صحنه: میانهٔ |v| ترک‌های تأییدشدهٔ فعال
+    // ── برآورد حرکت صحنه: میانهٔ |v| ترک‌های تأییدشدهٔ فعال ──────────────
     double scene_v = 0.0;
     {
         std::vector<double> sp;
         for (const auto& t : tracks_)
-            if (t.age >= MOT_MIN_AGE && t.missed == 0)
+            if (t.age >= params.mot_min_age && t.missed == 0 && t.vel_samples >= 2)
                 sp.push_back(t.velocity.norm());
         if (!sp.empty()) {
             std::nth_element(sp.begin(), sp.begin() + sp.size() / 2, sp.end());
@@ -665,35 +921,69 @@ std::vector<TrackedObstacle> ObstacleDetector::updateTracks(
         }
     }
 
+    // [FIX-5] هیسترزیس: ورود/خروج به حالت «صحنه متحرک» با دو آستانهٔ متفاوت
+    // تا فیلتر حرکتی نزدیک آستانه بین روشن/خاموش نپرد (فلیکر خروجی).
+    const bool was_moving = scene_moving_;
+    if (scene_moving_) {
+        if (scene_v < params.mot_scene_vmin_off) scene_moving_ = false;
+    } else {
+        if (scene_v > params.mot_scene_vmin_on) scene_moving_ = true;
+    }
+
+    // ── کپی خروجی — فیلترها فقط روی این اعمال می‌شوند ─────────────────────
+    std::vector<TrackedObstacle> out = tracks_;
+
     int n_self = 0, n_rear = 0;
-    if (scene_v > MOT_SCENE_VMIN) {
+    if (params.motion_filter_enable && scene_moving_) {
         std::vector<TrackedObstacle> kept;
-        kept.reserve(tracks_.size());
-        for (const auto& t : tracks_) {
-            if (t.missed > 0) { kept.push_back(t); continue; }        // coasted نگه داشته شود
-            if (t.age >= MOT_MIN_AGE && t.velocity.norm() < MOT_SELF_VMAX) {
-                ++n_self; continue;                                      // self: نصب‌شده روی ربات
+        kept.reserve(out.size());
+        for (const auto& t : out) {
+            if (t.missed > 0) { kept.push_back(t); continue; }  // coasted نگه داشته شود
+            if (t.age >= params.mot_min_age && t.vel_samples >= 2 &&
+                t.velocity.norm() < params.mot_self_vmax) {
+                ++n_self; continue;                                  // self: نصب‌شده روی ربات
             }
+            // [FIX-10] rear: فقط نیم‌فضای عقب — قبلاً در حرکت عقب/چرخش،
+            // مانع واقعیِ جلو هم می‌توانست rv>۰ بگیرد و سرکوب شود.
             const double r = std::hypot(t.box.center.x(), t.box.center.y());
-            if (t.age >= MOT_MIN_AGE && r > 1e-3) {
+            if (t.age >= params.mot_min_age && t.vel_samples >= 2 &&
+                t.box.center.x() < params.mot_rear_x_max && r > 1e-3) {
                 const double rv = (t.box.center.x() * t.velocity.x() +
                                    t.box.center.y() * t.velocity.y()) / r;
-                if (rv > MOT_REAR_RVMIN) { ++n_rear; continue; }         // rear: پشت ربات
+                if (rv > params.mot_rear_rvmin) { ++n_rear; continue; }  // rear: پشت ربات
             }
             kept.push_back(t);
         }
-        tracks_.swap(kept);
+        out.swap(kept);
+    }
+
+    // [FIX-6] تأیید زمانی: فقط ترک‌هایی که حداقل min_track_hits فریم متوالی
+    // دیده شده‌اند منتشر می‌شوند؛ خروجی متناوب جراحی خوشه و شبح‌نقطه‌ها از
+    // این گیت رد می‌شوند (state داخلی برای تطبیق فریم بعد سالم می‌ماند).
+    int n_unconfirmed = 0;
+    if (params.min_track_hits > 1) {
+        std::vector<TrackedObstacle> confirmed;
+        confirmed.reserve(out.size());
+        for (const auto& t : out) {
+            if (t.missed == 0 && t.age < params.min_track_hits) { ++n_unconfirmed; continue; }
+            confirmed.push_back(t);
+        }
+        out.swap(confirmed);
     }
 
     std::cout << "[MOTION] scene_v=" << std::fixed << std::setprecision(2) << scene_v
+              << " moving=" << (scene_moving_ ? 1 : 0)
+              << (was_moving != scene_moving_ ? " [transition]" : "")
               << " self=" << n_self << " rear=" << n_rear
-              << " kept=" << tracks_.size() << std::endl;
+              << " unconfirmed=" << n_unconfirmed
+              << " kept=" << out.size() << std::endl;
 
-    return tracks_;
+    return out;
 }
 
 void ObstacleDetector::resetTracks()
 {
     tracks_.clear();
     next_id_ = 1;
+    scene_moving_ = false;
 }

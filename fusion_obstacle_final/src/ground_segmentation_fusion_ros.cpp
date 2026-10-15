@@ -223,6 +223,20 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     declare_parameter("fusion.passthrough3_min", -1000.0);
     declare_parameter("fusion.passthrough3_max",  1000.0);
 
+    // تأیید obstacle دوربین با obstacle لیدار (پورت از نسخهٔ استاتیک):
+    // مانع LiDAR-only همیشه معتبر می‌ماند، اما خوشه‌های Camera-only فقط
+    // در صورت تطابق مکانی با شواهد لیدار قبول می‌شوند. چون در این نسخه
+    // segmentation روی ابر ادغامی انجام می‌شود، منشأ هر نقطهٔ obstacle با
+    // تطابق شعاعی (fusion.depth_match_radius) با ابرهای هر سنسور بازسازی
+    // می‌شود و سپس همان منطق خوشه‌ای نسخهٔ استاتیک اعمال می‌گردد.
+    declare_parameter("fusion.confirm_depth_with_lidar", true);
+    declare_parameter("fusion.depth_match_radius",             0.05); // [m]
+    declare_parameter("fusion.depth_cluster_tolerance",        0.25); // [m]
+    declare_parameter("fusion.depth_min_cluster_points",       3);
+    declare_parameter("fusion.depth_confirm_radius_xy",        0.45); // [m] (استاتیک: 0.35 — در حرکت عدم‌هم‌زمانی سنسورها بیشتر است)
+    declare_parameter("fusion.depth_confirm_max_dz",           0.30); // [m]
+    declare_parameter("fusion.depth_confirm_min_lidar_points", 2);
+
     get_parameter("algorithm",       algorithm_name_);
     get_parameter("lidar1_topic",    lidar1_topic_);
     get_parameter("lidar2_topic",    lidar2_topic_);
@@ -250,6 +264,21 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     get_parameter("fusion.passthrough3_field", passthrough3_field_);
     get_parameter("fusion.passthrough3_min", passthrough3_min_);
     get_parameter("fusion.passthrough3_max", passthrough3_max_);
+    get_parameter("fusion.confirm_depth_with_lidar", confirm_depth_with_lidar_);
+    get_parameter("fusion.depth_match_radius",             depth_match_radius_);
+    get_parameter("fusion.depth_cluster_tolerance",        depth_cluster_tolerance_);
+    get_parameter("fusion.depth_min_cluster_points",       depth_min_cluster_points_);
+    get_parameter("fusion.depth_confirm_radius_xy",        depth_confirm_radius_xy_);
+    get_parameter("fusion.depth_confirm_max_dz",           depth_confirm_max_dz_);
+    get_parameter("fusion.depth_confirm_min_lidar_points", depth_confirm_min_lidar_points_);
+
+    // مقادیر نامعتبر پارامترها را به بازهٔ امن برگردان
+    if (depth_match_radius_       <= 0.0) depth_match_radius_       = 0.05;
+    if (depth_cluster_tolerance_  <= 0.0) depth_cluster_tolerance_  = 0.25;
+    if (depth_confirm_radius_xy_  <= 0.0) depth_confirm_radius_xy_  = 0.45;
+    if (depth_confirm_max_dz_     <= 0.0) depth_confirm_max_dz_     = 0.30;
+    depth_min_cluster_points_       = std::max(1, depth_min_cluster_points_);
+    depth_confirm_min_lidar_points_ = std::max(1, depth_confirm_min_lidar_points_);
 
     algorithm_ = createPlugin(algorithm_name_);
     if (!algorithm_) {
@@ -317,6 +346,10 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     RCLCPP_INFO(get_logger(), "  [PassThrough 3] %s (%s in [%.2f, %.2f])",
         use_passthrough3_ ? "ON" : "OFF",
         passthrough3_field_.c_str(), passthrough3_min_, passthrough3_max_);
+    RCLCPP_INFO(get_logger(), "  [DepthConfirm] %s (match_r=%.2f m, cl_tol=%.2f, min_cl=%d, r_xy=%.2f, dz=%.2f, min_lidar=%d)",
+        confirm_depth_with_lidar_ ? "ON" : "OFF",
+        depth_match_radius_, depth_cluster_tolerance_, depth_min_cluster_points_,
+        depth_confirm_radius_xy_, depth_confirm_max_dz_, depth_confirm_min_lidar_points_);
     RCLCPP_INFO(get_logger(), "  [PolarFilter] %s (r_bin=%.2f m, theta_bin=%.1f deg, min_pts=%d)",
         op.use_polar_filter ? "ON" : "OFF",
         op.polar_radial_bin, op.polar_angular_bin, op.polar_min_points);
@@ -633,6 +666,26 @@ void GroundSegmentationFusionNode::tryProcessFusion()
 
     RCLCPP_INFO(get_logger(), "[FUSION] Ground: %zu | Obstacle: %zu",
         result.ground->size(), result.obstacle->size());
+
+    // ── تأیید obstacle دوربین با شواهد لیدار ─────────────────────────────
+    // خوشه‌های Camera-only بدون پشتیبانی لیدار حذف می‌شوند؛ نقاط LiDAR-only
+    // و نقاط ناحیهٔ هم‌پوشان دست‌نخورده می‌مانند (پورت از نسخهٔ استاتیک).
+    if (confirm_depth_with_lidar_) {
+        pcl::PointCloud<PointT>::Ptr depth_obs(new pcl::PointCloud<PointT>);
+        pcl::PointCloud<PointT>::Ptr lidar_obs(new pcl::PointCloud<PointT>);
+        splitObstaclePointsBySource(result.obstacle,
+            depth_ds, lidar1_ds, lidar2_ds, depth_obs, lidar_obs);
+        auto confirmed_depth = filterDepthObstaclesByLidar(depth_obs, lidar_obs);
+
+        pcl::PointCloud<PointT>::Ptr merged(new pcl::PointCloud<PointT>);
+        *merged += *lidar_obs;
+        *merged += *confirmed_depth;
+        result.obstacle = merged;
+
+        RCLCPP_INFO(get_logger(),
+            "[FUSION] Obstacle after depth confirmation: %zu (lidar: %zu, depth confirmed: %zu)",
+            result.obstacle->size(), lidar_obs->size(), confirmed_depth->size());
+    }
 
     publishCloud(ref_header, result.ground,   ground_pub_);
     publishCloud(ref_header, result.obstacle, obstacle_pub_);
@@ -956,6 +1009,165 @@ pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::cropByZMin(
     out->width  = out->points.size();
     out->height = 1;
     return out;
+}
+
+void GroundSegmentationFusionNode::splitObstaclePointsBySource(
+    const pcl::PointCloud<PointT>::Ptr& obstacle,
+    const pcl::PointCloud<PointT>::Ptr& depth_cloud,
+    const pcl::PointCloud<PointT>::Ptr& lidar1_cloud,
+    const pcl::PointCloud<PointT>::Ptr& lidar2_cloud,
+    pcl::PointCloud<PointT>::Ptr& depth_obstacle,
+    pcl::PointCloud<PointT>::Ptr& lidar_obstacle) const
+{
+    depth_obstacle->clear();
+    lidar_obstacle->clear();
+    if (!obstacle || obstacle->empty()) return;
+
+    // ابر لیدار ترکیبی (هر دو لیدار «شواهد لیدار» محسوب می‌شوند)
+    pcl::PointCloud<PointT>::Ptr lidar_all(new pcl::PointCloud<PointT>);
+    if (lidar1_cloud) *lidar_all += *lidar1_cloud;
+    if (lidar2_cloud) *lidar_all += *lidar2_cloud;
+
+    pcl::search::KdTree<PointT>::Ptr lidar_tree;
+    if (!lidar_all->empty()) {
+        lidar_tree.reset(new pcl::search::KdTree<PointT>);
+        lidar_tree->setInputCloud(lidar_all);
+    }
+    pcl::search::KdTree<PointT>::Ptr depth_tree;
+    if (depth_cloud && !depth_cloud->empty()) {
+        depth_tree.reset(new pcl::search::KdTree<PointT>);
+        depth_tree->setInputCloud(depth_cloud);
+    }
+
+    const double r = depth_match_radius_;
+    size_t unmatched = 0;
+
+    for (const auto& p : obstacle->points) {
+        std::vector<int> nn_idx;
+        std::vector<float> nn_dist;
+
+        // اولویت با لیدار: نقاط ناحیهٔ هم‌پوشان (هم لیدار هم دوربین) نیازی
+        // به تأیید ندارند و مستقیم معتبرند.
+        if (lidar_tree &&
+            lidar_tree->radiusSearch(p, r, nn_idx, nn_dist, 1) > 0) {
+            lidar_obstacle->points.push_back(p);
+            continue;
+        }
+        if (depth_tree &&
+            depth_tree->radiusSearch(p, r, nn_idx, nn_dist, 1) > 0) {
+            depth_obstacle->points.push_back(p);
+            continue;
+        }
+        // نقطه به هیچ ابر سنسوری نزدیک نیست (محاسباتی/عددی) — محافظه‌کارانه
+        // نگه داشته می‌شود تا مانع واقعی بی‌جهت حذف نشود.
+        ++unmatched;
+        lidar_obstacle->points.push_back(p);
+    }
+
+    depth_obstacle->width  = depth_obstacle->points.size();
+    depth_obstacle->height = 1;
+    lidar_obstacle->width  = lidar_obstacle->points.size();
+    lidar_obstacle->height = 1;
+
+    if (unmatched > 0) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+            "[FUSION] Depth confirmation: %zu obstacle pts matched no sensor cloud (kept)",
+            unmatched);
+    }
+}
+
+pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::filterDepthObstaclesByLidar(
+    const pcl::PointCloud<PointT>::Ptr& depth_obstacles,
+    const pcl::PointCloud<PointT>::Ptr& lidar_obstacles)
+{
+    pcl::PointCloud<PointT>::Ptr confirmed(new pcl::PointCloud<PointT>);
+
+    if (!depth_obstacles || depth_obstacles->empty())
+        return confirmed;
+
+    // بدون شواهد obstacle لیدار، مانع Camera-only وارد خروجی نهایی نمی‌شود.
+    if (!lidar_obstacles || lidar_obstacles->empty()) {
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+            "[FUSION] Depth confirmation: %zu depth pts rejected — no LiDAR obstacle evidence",
+            depth_obstacles->size());
+        return confirmed;
+    }
+
+    // ابتدا نقاط obstacle دوربین خوشه‌بندی می‌شوند تا «تأیید» در سطح خوشه/جسم
+    // انجام شود، نه فقط در سطح چند نقطهٔ پراکنده.
+    pcl::search::KdTree<PointT>::Ptr depth_tree(new pcl::search::KdTree<PointT>);
+    depth_tree->setInputCloud(depth_obstacles);
+
+    std::vector<char> visited(depth_obstacles->size(), 0);
+    const double r2_xy = depth_confirm_radius_xy_ * depth_confirm_radius_xy_;
+    size_t total_clusters = 0;
+    size_t confirmed_clusters = 0;
+
+    for (size_t seed = 0; seed < depth_obstacles->size(); ++seed) {
+        if (visited[seed]) continue;
+
+        std::vector<int> cluster;
+        std::vector<int> stack(1, static_cast<int>(seed));
+        visited[seed] = 1;
+
+        while (!stack.empty()) {
+            const int idx = stack.back();
+            stack.pop_back();
+            cluster.push_back(idx);
+
+            std::vector<int> nn_indices;
+            std::vector<float> nn_distances;
+            depth_tree->radiusSearch(
+                depth_obstacles->points[idx], depth_cluster_tolerance_,
+                nn_indices, nn_distances);
+
+            for (const int j : nn_indices) {
+                if (visited[static_cast<size_t>(j)]) continue;
+                visited[static_cast<size_t>(j)] = 1;
+                stack.push_back(j);
+            }
+        }
+
+        if (cluster.size() < static_cast<size_t>(depth_min_cluster_points_))
+            continue;
+        total_clusters++;
+
+        // مرکز خوشهٔ دوربین
+        double cx = 0.0, cy = 0.0, cz = 0.0;
+        for (const int idx : cluster) {
+            const auto& p = depth_obstacles->points[idx];
+            cx += p.x; cy += p.y; cz += p.z;
+        }
+        cx /= cluster.size(); cy /= cluster.size(); cz /= cluster.size();
+
+        // وجود حداقل depth_confirm_min_lidar_points نقطه obstacle لیدار در
+        // همان ناحیه، نشانهٔ این است که دوربین یک false positive مستقل نساخته است.
+        int lidar_support = 0;
+        for (const auto& lp : lidar_obstacles->points) {
+            const double dx = static_cast<double>(lp.x) - cx;
+            const double dy = static_cast<double>(lp.y) - cy;
+            const double dz = static_cast<double>(lp.z) - cz;
+            if (dx * dx + dy * dy <= r2_xy &&
+                std::fabs(dz) <= depth_confirm_max_dz_)
+                ++lidar_support;
+        }
+
+        if (lidar_support >= depth_confirm_min_lidar_points_) {
+            confirmed_clusters++;
+            confirmed->points.reserve(confirmed->points.size() + cluster.size());
+            for (const int idx : cluster)
+                confirmed->points.push_back(depth_obstacles->points[idx]);
+        }
+    }
+
+    confirmed->width  = confirmed->points.size();
+    confirmed->height = 1;
+
+    RCLCPP_INFO(get_logger(),
+        "[FUSION] Depth confirmation: %zu/%zu clusters confirmed | %zu → %zu pts",
+        confirmed_clusters, total_clusters, depth_obstacles->size(), confirmed->size());
+
+    return confirmed;
 }
 
 pcl::PointCloud<PointT>::Ptr GroundSegmentationFusionNode::applyPassThrough(
