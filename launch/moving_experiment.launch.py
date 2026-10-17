@@ -29,6 +29,23 @@ DISTANCE_M     = 2.50
 EXPERIMENT_ID  = 'EXP_MOVING_002'
 ALGORITHM      = 'csf'
 
+# ── ROI ارزیابی (پروتکل §۱ — باید برای همهٔ آزمایش‌ها یکسان باشد) ────────
+ROI_MIN_RANGE = 0.30      # [m]
+ROI_MAX_RANGE = 12.0      # [m]  — باید با max_range نود فیوژن یکی باشد
+ROI_MIN_ANGLE = -180.0    # [deg]
+ROI_MAX_ANGLE =  180.0    # [deg]
+ROI_MIN_Z     = -0.50     # [m]
+ROI_MAX_Z     =  2.00     # [m]
+MATCH_TOL_M   = 0.50      # [m] حداکثر خطای 3D تطبیق کاندید با هدف
+CONFIRM_FRAMES = 2        # پنجرهٔ تأیید زمانی (باید ≥ min_track_hits نود پردازش)
+
+# ── اهداف مورد انتظار (برای چند جسم؛ هدف اصلی = distance_m روی محور x) ──
+# مثال: جسم دوم در ۵۵ درجه چپ، فاصلهٔ نامینال ۴ متر:
+# EXTRA_TARGET_ANGLES = [55.0]
+# EXTRA_TARGET_DISTANCES = [4.0]
+EXTRA_TARGET_ANGLES    = []   # [deg]
+EXTRA_TARGET_DISTANCES = []   # [m]
+
 
 def generate_launch_description():
     return LaunchDescription([
@@ -45,6 +62,7 @@ def generate_launch_description():
         # ۳) نرمال‌ساز stampها به دامنهٔ /clock (حل مشکل ساعت‌های متفاوت داخل bag)
         #    ⚠️ اگر stamp_doctor stamp را با «زمان دریافت» جایگزین می‌کند، در YAML
         #    motion_compensation را false کنید؛ در غیر این صورت جبران حرکت خطا اضافه می‌کند.
+        #    (مستندات کامل: docs/MOTION_COMPENSATION_DECISION.md)
         ExecuteProcess(cmd=[
             'python3', DOCTOR,
             '/airy1/points', '/airy2/points', '/camera/camera/depth/color/points',
@@ -64,7 +82,7 @@ def generate_launch_description():
             ],
             output='screen'),
 
-        # ۵) نود ارزیابی
+        # ۵) نود ارزیابی (ROI + Detection/FP metrics)
         Node(
             package='fusion_obstacle',
             executable='evaluation_node',
@@ -76,6 +94,19 @@ def generate_launch_description():
                 'distance_m': DISTANCE_M,
                 'approach_speed': APPROACH_SPEED,
                 'motion_start_time': START_TIME,
+                # ROI (پروتکل §۱)
+                'roi_min_range': ROI_MIN_RANGE,
+                'roi_max_range': ROI_MAX_RANGE,
+                'roi_min_angle_deg': ROI_MIN_ANGLE,
+                'roi_max_angle_deg': ROI_MAX_ANGLE,
+                'roi_min_z': ROI_MIN_Z,
+                'roi_max_z': ROI_MAX_Z,
+                # تطبیق (پروتکل §۲)
+                'match_tolerance_m': MATCH_TOL_M,
+                'confirmation_frames': CONFIRM_FRAMES,
+                'expected_angle_deg': 0.0,
+                'extra_target_angles_deg': EXTRA_TARGET_ANGLES,
+                'extra_target_distances_m': EXTRA_TARGET_DISTANCES,
                 'use_sim_time': True,
             }],
             output='screen'),

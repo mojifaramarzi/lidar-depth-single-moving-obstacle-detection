@@ -461,6 +461,109 @@ static std::vector<std::vector<int>> fineClusterPoints(
 //  تعداد/سهم inlier کافی + گسترهٔ افقی ≥ wall_remove_min_width + گسترهٔ
 //  قائم ≥ wall_remove_min_height. این دو گستره باعث می‌شوند وجهِ صافِ خود
 //  مانع (مثل صفحهٔ چوبی کوچک) اشتباهی حذف نشود.
+
+// ============================================================
+// لایه‌برداری صفحهٔ افقی غالب (تودهٔ کفیِ misclassified) از خوشه
+// وقتی CSF کف/سطحِ بین جسم و دیوار را obstacle کند، صفحهٔ افقیِ بزرگِ
+// غالبِ خوشه را می‌کند و بقیه (جسم) را نگه می‌دارد. ایمنی: فقط صفحه‌های
+// بزرگ (≥min_inliers و گستره ≥min_extent) کنده می‌شوند و فقط اگر
+// باقیمانده هنوز خوشهٔ معتبری بماند (≥surgery_min_remain).
+// ============================================================
+std::vector<int> ObstacleDetector::peelSlabPlanes(
+    const pcl::PointCloud<PointT>::Ptr& cloud,
+    const std::vector<int>& indices) const
+{
+    std::vector<int> remaining = indices;
+
+    for (int iter = 0; iter < params.slab_peel_max_planes; ++iter)
+    {
+        if (static_cast<int>(remaining.size()) < params.slab_peel_min_inliers) break;
+
+        // برازش PCA: کوچک‌ترین بردار ویژه = نرمال صفحه (همان الگوی peelWallPlanes)
+        Eigen::Vector3f q = Eigen::Vector3f::Zero();
+        for (int idx : remaining)
+            q += Eigen::Vector3f(cloud->points[idx].x,
+                                 cloud->points[idx].y,
+                                 cloud->points[idx].z);
+        q /= static_cast<float>(remaining.size());
+        Eigen::Matrix3f cov = Eigen::Matrix3f::Zero();
+        for (int idx : remaining) {
+            Eigen::Vector3f v = Eigen::Vector3f(cloud->points[idx].x,
+                                                cloud->points[idx].y,
+                                                cloud->points[idx].z) - q;
+            cov += v * v.transpose();
+        }
+        cov /= static_cast<float>(remaining.size());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> es(cov);
+        if (es.info() != Eigen::Success) break;
+        Eigen::Vector3f n = es.eigenvectors().col(0);
+
+        if (std::fabs(n.z()) < static_cast<float>(params.slab_peel_min_nz)) {
+            std::cout << "[SLAB-PEEL] break: plane not horizontal (|n.z|="
+                      << std::fabs(n.z()) << " < " << params.slab_peel_min_nz << ")"
+                      << std::endl;
+            break;
+        }
+
+        // inlierهای صفحهٔ افقی
+        std::vector<int> inl;
+        inl.reserve(remaining.size());
+        for (int idx : remaining) {
+            const auto& p = cloud->points[idx];
+            const float d = std::fabs(
+                (Eigen::Vector3f(p.x, p.y, p.z) - q).dot(n));
+            if (d < static_cast<float>(params.slab_peel_tol)) inl.push_back(idx);
+        }
+        if (static_cast<int>(inl.size()) < params.slab_peel_min_inliers) {
+            std::cout << "[SLAB-PEEL] break: inliers=" << inl.size()
+                      << " < " << params.slab_peel_min_inliers << std::endl;
+            break;
+        }
+
+        // گسترهٔ درون‌صفحه‌ای (صفحهٔ بزرگ است یا فقط سَرِ یک جسم کوچک؟)
+        Eigen::Vector3f u = (std::fabs(n.z()) < 0.9f)
+            ? n.cross(Eigen::Vector3f::UnitZ()).normalized()
+            : n.cross(Eigen::Vector3f::UnitX()).normalized();
+        const Eigen::Vector3f v = n.cross(u);
+        float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
+        for (int idx : inl) {
+            const Eigen::Vector3f d = Eigen::Vector3f(cloud->points[idx].x,
+                                                      cloud->points[idx].y,
+                                                      cloud->points[idx].z) - q;
+            const float pu = d.dot(u), pv = d.dot(v);
+            umin = std::min(umin, pu); umax = std::max(umax, pu);
+            vmin = std::min(vmin, pv); vmax = std::max(vmax, pv);
+        }
+        const double extent = std::max(static_cast<double>(umax - umin),
+                                       static_cast<double>(vmax - vmin));
+        if (extent < params.slab_peel_min_extent) {
+            std::cout << "[SLAB-PEEL] break: extent=" << extent
+                      << " < " << params.slab_peel_min_extent << std::endl;
+            break;
+        }
+
+        // باقیمانده (جسم) — باید خوشهٔ معتبری بماند وگرنه هیچ نمی‌کنیم
+        std::sort(inl.begin(), inl.end());
+        std::vector<int> rest;
+        rest.reserve(remaining.size() - inl.size());
+        for (int idx : remaining)
+            if (!std::binary_search(inl.begin(), inl.end(), idx)) rest.push_back(idx);
+        if (static_cast<int>(rest.size()) < params.surgery_min_remain) {
+            std::cout << "[SLAB-PEEL] break: remainder=" << rest.size()
+                      << " < surgery_min_remain=" << params.surgery_min_remain
+                      << " (keep everything)" << std::endl;
+            break;
+        }
+
+        std::cout << "[SLAB-PEEL] removed plane: inliers=" << inl.size()
+                  << "/" << remaining.size() << " extent=" << extent
+                  << " nz=" << std::fabs(n.z()) << " -> remain=" << rest.size()
+                  << std::endl;
+        remaining = rest;
+    }
+    return remaining;
+}
+
 // ============================================================
 std::vector<int> ObstacleDetector::peelWallPlanes(
     const pcl::PointCloud<PointT>::Ptr& cloud,
@@ -646,8 +749,12 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
         {
             // ۰) لایه‌برداری صفحهٔ عمودی غالب (دیوار) — قبل از هر تفکیکی.
             //    اگر چیزی نماند (خوشه = دیوار خالص)، مستقیم رد می‌شود.
+            // اول صفحهٔ افقی غالب (تودهٔ کفی)، بعد صفحهٔ عمودی (دیوار)
+            std::vector<int> peeled = c;
+            if (params.slab_peel_enable)
+                peeled = peelSlabPlanes(cloud, peeled);
             const std::vector<int> work = params.wall_remove_enable
-                ? peelWallPlanes(cloud, c) : c;
+                ? peelWallPlanes(cloud, peeled) : peeled;
             if (rescue_trigger)
                 std::cout << "[RESCUE] wallish cluster (" << why_early << ") r="
                           << std::fixed << std::setprecision(2) << b.range
@@ -657,6 +764,17 @@ std::vector<TrackedObstacle> ObstacleDetector::detect(
             {
                 std::cout << "[SURGERY] nothing left after wall peel (pure wall)"
                           << std::endl;
+                continue;
+            }
+            // [RESCUE-DISCARD] خوشهٔ wallish که پس از پوست‌کنی بیشترِ آستانه
+            // حذف شده: باقیمانده «ریزهٔ دیوار» است، نه مانع. دور ریخته می‌شود
+            // (مانعِ واقعی معمولاً خوشهٔ جدای خود را دارد یا از آستانه بزرگ‌تر
+            // می‌ماند). با wall_rescue_min_remain=0 خاموش است.
+            if (rescue_trigger && params.wall_rescue_min_remain > 0 &&
+                static_cast<int>(work.size()) < params.wall_rescue_min_remain)
+            {
+                std::cout << "[RESCUE] discard wall residue: remain=" << work.size()
+                          << " < " << params.wall_rescue_min_remain << std::endl;
                 continue;
             }
             // [FIX-7] eps ریز تطبیقی با فاصله — مانع دور با eps ثابت می‌شکست

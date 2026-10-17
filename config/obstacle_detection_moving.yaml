@@ -25,7 +25,12 @@ ground_segmentation_fusion_node:
     z_min_crop: -0.5            # ⚠️ در حرکت روی کف صاف، z کف در base_link ثابت می‌ماند
     min_process_interval: 0.10  # 10 Hz → 5cm جابجایی ظاهری بین فریم‌ها
 
-    # ── جبران حرکت / همگام‌سازی ─────────────────────────────
+    # ── جبران حرکت / همگام‌سازی (تصمیم نهایی: docs/MOTION_COMPENSATION_DECISION.md) ──
+    # دو حالت معتبر — هرگز همزمان فعال نکن:
+    #   الف) stamp_doctor جایگزین stamp با زمان دریافت می‌کند → motion_compensation=false
+    #      (حرکت در هم‌زمانی stampها «جذب» می‌شود؛ جبران اضافه = خطا)
+    #   ب) stamp اصلی سنسورها معتبر است → motion_compensation=true و fixed_frame=odom
+    # تشخیص: rosbag echo روی /fix/* — اگر stamp≈arrival → حالت الف؛ اگر stamp≈/clock → حالت ب
     motion_compensation: false
     fixed_frame: "odom"
     depth_stamp_shift_ms: 0.0
@@ -37,6 +42,9 @@ ground_segmentation_fusion_node:
     fusion.depth_cluster_tolerance: 0.25        # [m] خوشه‌بندی نقاط obstacle دوربین
     fusion.depth_min_cluster_points: 3
     fusion.depth_confirm_radius_xy: 0.45        # [m] شعاع تطابق XY (استاتیک: 0.35 — در حرکت عدم‌هم‌زمانی بیشتر است)
+    # ⚠️ اعتبارسنجی حرکتی (docs/EVALUATION_PROTOCOL.md §۷): اگر Detection Rate پایین آمد
+    #    ولی raw_fp_points کم است، خوشه‌های depth-only واقعی در حال حذف‌اند → این مقدار را
+    #    با گام ۰٫۰۵ بالا ببر تا matches لیداری پیدا شوند؛ اگر FP بالا رفت، پایین ببر.
     fusion.depth_confirm_max_dz: 0.30           # [m]
     fusion.depth_confirm_min_lidar_points: 2
 
@@ -138,9 +146,9 @@ ground_segmentation_fusion_node:
     obs.surgery_h: 0.7
     obs.surgery_vol: 1.5
     obs.surgery_fine_eps: 0.12
-    obs.surgery_fine_eps2: 0.08
+    obs.surgery_fine_eps2: 0.06
     obs.surgery_adaptive_eps: true    # eps ریز با فاصله رشد می‌کند (مانع دور نشکند)
-    obs.surgery_z_floor: 0.06
+    obs.surgery_z_floor: 0.12
     obs.surgery_z_split: 0.6
     obs.surgery_plane_tol2: 0.12
     obs.surgery_max_vol: 0.8
@@ -159,11 +167,26 @@ ground_segmentation_fusion_node:
     obs.wall_remove_max_planes: 2      # حداکثر صفحه‌های پیاپی
     obs.wall_remove_max_tilt_deg: 25.0 # حداکثر انحراف نرمال از افق
 
+    # ── لایه‌برداری صفحهٔ افقی غالب (تودهٔ کفی misclassified) ───────────
+    # ریشهٔ پنجرهٔ کور: CSF کفِ بین sign و دیوار را obstacle می‌کند؛ خوشه‌بندی
+    # از روی آن پل، sign و دیوار را یکی می‌کند و w از max_w رد می‌شود.
+    # تست شد: CSF (0.30/0.45/0.60) و خوشه‌بندی سفت‌تر هر دو شکست خوردند.
+    obs.slab_peel_enable: true        # نتیجهٔ EXP_MOVING_008: DR 97.3% / FP 2.7%
+    obs.slab_peel_tol: 0.06           # [m]
+    obs.slab_peel_min_nz: 0.90        # حداقل |n.z|
+    obs.slab_peel_min_inliers: 120
+    obs.slab_peel_min_extent: 0.8     # [m] حداقل گستره (سَرِ جسم کوچک کنده نمی‌شود)
+    obs.slab_peel_max_planes: 3
+
     # ── ردیابی ──────────────────────────────────────────────
     obs.enable_tracking: true
     obs.tracking_gate: 0.8
     obs.track_max_age: 5
     obs.min_track_hits: 2        # تأیید زمانی: حذف جعبه‌های شبح تک‌فریمی
+    # ⚠️ نکتهٔ معیار (پروتکل §۲): تأخیر این تأیید در ارزیابی با
+    #    confirmation_frames (پیش‌فرض ۲ = همین مقدار) جبران می‌شود —
+    #    پس Detection Rate فریمی تحت تأثیر نمی‌گیرد. اگر خواستی hits=1،
+    #    confirmation_frames را هم ۱ بگذار تا جعبه‌های شبح وارد معیار شوند.
     obs.min_range: 0.2
 
     # ── فیلتر مبتنی بر حرکت (self/rear) ─────────────────────
@@ -173,7 +196,7 @@ ground_segmentation_fusion_node:
     obs.mot_scene_vmin_off: 0.15  # خروج از حالت «در حال حرکت»
     obs.mot_self_vmax: 0.10       # ⚠️ با 0.20 در لاگ فریم‌هایی kept=0 دیده شد — سرعت لحظه‌ای مانع واقعی زیر 0.20 افت می‌کرد و به‌اشتباه self حذف می‌شد
     obs.mot_rear_rvmin: 0.15      # سرعت شعاعی دورشوندگی = پشت ربات
-    obs.mot_rear_x_max: 0.0       # فیلتر rear فقط برای x < 0 (نیم‌فضای عقب)
+    obs.mot_rear_x_max: -0.5      # ناحیهٔ rear فقط نزدیک بدنه (sign پشت ربات حذف نمی‌شود) — EXP_MOVING_008
     obs.mot_min_age: 3
 
     # ── تشخیص شکل ───────────────────────────────────────────

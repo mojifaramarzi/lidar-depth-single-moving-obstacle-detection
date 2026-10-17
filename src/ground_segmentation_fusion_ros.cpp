@@ -441,6 +441,13 @@ void GroundSegmentationFusionNode::declareObstacleParameters()
     declare_parameter("obs.wall_remove_min_height",   p.wall_remove_min_height);
     declare_parameter("obs.wall_remove_max_planes",   p.wall_remove_max_planes);
     declare_parameter("obs.wall_remove_max_tilt_deg", p.wall_remove_max_tilt_deg);
+    declare_parameter("obs.slab_peel_enable",      p.slab_peel_enable);
+    declare_parameter("obs.slab_peel_tol",         p.slab_peel_tol);
+    declare_parameter("obs.slab_peel_min_nz",      p.slab_peel_min_nz);
+    declare_parameter("obs.slab_peel_min_inliers", p.slab_peel_min_inliers);
+    declare_parameter("obs.slab_peel_min_extent",  p.slab_peel_min_extent);
+    declare_parameter("obs.slab_peel_max_planes",  p.slab_peel_max_planes);
+    declare_parameter("obs.wall_rescue_min_remain", p.wall_rescue_min_remain);
     // ── ردیابی + فیلتر حرکتی ──
     declare_parameter("obs.enable_tracking",      p.enable_tracking);
     declare_parameter("obs.tracking_gate",        p.tracking_gate);
@@ -523,6 +530,13 @@ void GroundSegmentationFusionNode::fetchObstacleParameters()
     get_parameter("obs.wall_remove_min_height",   p.wall_remove_min_height);
     get_parameter("obs.wall_remove_max_planes",   p.wall_remove_max_planes);
     get_parameter("obs.wall_remove_max_tilt_deg", p.wall_remove_max_tilt_deg);
+    get_parameter("obs.slab_peel_enable",      p.slab_peel_enable);
+    get_parameter("obs.slab_peel_tol",         p.slab_peel_tol);
+    get_parameter("obs.slab_peel_min_nz",      p.slab_peel_min_nz);
+    get_parameter("obs.slab_peel_min_inliers", p.slab_peel_min_inliers);
+    get_parameter("obs.slab_peel_min_extent",  p.slab_peel_min_extent);
+    get_parameter("obs.slab_peel_max_planes",  p.slab_peel_max_planes);
+    get_parameter("obs.wall_rescue_min_remain", p.wall_rescue_min_remain);
     get_parameter("obs.enable_tracking",      p.enable_tracking);
     get_parameter("obs.tracking_gate",        p.tracking_gate);
     get_parameter("obs.track_max_age",        p.track_max_age);

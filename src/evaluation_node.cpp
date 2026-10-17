@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 // حداکثر سن پیام در بافر قبل از پاک شدن [s]
@@ -37,6 +39,28 @@ EvaluationNode::EvaluationNode()
     declare_parameter("seg_runtime_topic", std::string("/seg_runtime_ms"));
     declare_parameter("use_x_distance", false);   // true = فاصله فقط روی محور x (نه hypot)
 
+    // ── ROI (پروتکل §۱) ────────────────────────────────────────────────────
+    declare_parameter("roi_min_range", 0.30);       // [m]
+    declare_parameter("roi_max_range", 12.0);       // [m]
+    declare_parameter("roi_min_angle_deg", -180.0);
+    declare_parameter("roi_max_angle_deg",  180.0);
+    declare_parameter("roi_min_z", -0.50);          // [m]
+    declare_parameter("roi_max_z",  2.00);          // [m]
+
+    // ── معیار تطبیق (پروتکل §۲) ────────────────────────────────────────────
+    declare_parameter("match_tolerance_m", 0.50);   // [m] حداکثر خطای XY تطبیق
+    declare_parameter("match_max_dz_m", 0.60);      // [m] حداکثر اختلاف z مرکز جعبه
+    declare_parameter("expected_target_z_m", 0.30); // [m] ارتفاع مورد انتظار مرکز جعبه
+    declare_parameter("expected_stop_distance_m", -1.0); // [m] فاصلهٔ توقف ربات در approach (−1=غیرفعال)
+    declare_parameter("confirmation_frames", 2);    // پنجرهٔ تأیید زمانی [فریم]
+    declare_parameter("debug_match", false);        // لاگ تشخیصی تطبیق (دورهٔ دیباگ)
+    declare_parameter("include_coasted", false);    // ترک‌های coasted هم «تشخیص» حساب شوند
+    declare_parameter("expected_angle_deg", 0.0);   // سمت هدف اصلی [deg]
+    declare_parameter("extra_target_angles_deg",
+                      std::vector<double>{});       // اهداف اضافه: سمت‌ها [deg]
+    declare_parameter("extra_target_distances_m",
+                      std::vector<double>{});       // اهداف اضافه: فاصله‌های نامینال [m]
+
     get_parameter("algorithm",     algorithm_);
     get_parameter("experiment_id", experiment_id_);
     get_parameter("output_dir",    output_dir_);
@@ -54,6 +78,45 @@ EvaluationNode::EvaluationNode()
     get_parameter("seg_runtime_topic", seg_rt_topic);
     get_parameter("use_x_distance", use_x_distance_);
 
+    get_parameter("roi_min_range", roi_min_range_);
+    get_parameter("roi_max_range", roi_max_range_);
+    get_parameter("roi_min_angle_deg", roi_min_angle_deg_);
+    get_parameter("roi_max_angle_deg", roi_max_angle_deg_);
+    get_parameter("roi_min_z", roi_min_z_);
+    get_parameter("roi_max_z", roi_max_z_);
+
+    get_parameter("match_tolerance_m", match_tolerance_m_);
+    get_parameter("match_max_dz_m", match_max_dz_m_);
+    get_parameter("expected_target_z_m", expected_target_z_m_);
+    get_parameter("expected_stop_distance_m", expected_stop_distance_m_);
+    get_parameter("confirmation_frames", confirmation_frames_);
+    get_parameter("debug_match", debug_match_);
+    get_parameter("include_coasted", include_coasted_);
+    get_parameter("expected_angle_deg", expected_angle_deg_);
+    get_parameter("extra_target_angles_deg", extra_target_angles_deg_);
+    get_parameter("extra_target_distances_m", extra_target_distances_m_);
+
+    // ── ساخت فهرست اهداف مورد انتظار ───────────────────────────────────────
+    // هدف ۰: همیشه وجود دارد (زاویه expected_angle_deg، فاصله distance_m_)
+    if (distance_m_ != -1.0) {
+        targets_.push_back(ExpectedTarget{expected_angle_deg_, distance_m_});
+    }
+    // اهداف اضافه: آرایه‌ها باید هم‌طول باشند
+    const size_t n_extra = std::min(extra_target_angles_deg_.size(),
+                                    extra_target_distances_m_.size());
+    for (size_t i = 0; i < n_extra; ++i) {
+        if (extra_target_distances_m_[i] <= 0.0) continue;
+        targets_.push_back(ExpectedTarget{extra_target_angles_deg_[i],
+                                          extra_target_distances_m_[i]});
+    }
+    if (extra_target_angles_deg_.size() != extra_target_distances_m_.size()) {
+        RCLCPP_WARN(get_logger(),
+            "extra_target_angles_deg (%zu) != extra_target_distances_m (%zu) — "
+            "به تعداد کوچک‌تر اضافه شد.",
+            extra_target_angles_deg_.size(), extra_target_distances_m_.size());
+    }
+    target_match_windows_.resize(targets_.size());
+
     // ── باز کردن ~ در مسیرها (bash داخل -p آن را باز نمی‌کند) ─────────────
     auto expandTilde = [](std::string path) {
         if (!path.empty() && path[0] == '~') {
@@ -65,7 +128,8 @@ EvaluationNode::EvaluationNode()
     output_dir_ = expandTilde(output_dir_);
 
     RCLCPP_INFO(get_logger(), "================================================");
-    RCLCPP_INFO(get_logger(), "  Evaluation Node (no-GT version)");
+    RCLCPP_INFO(get_logger(), "  Evaluation Node v2.1 (XY-match + dz-gate + stop-model)");
+    RCLCPP_INFO(get_logger(), "  Build check: if you do NOT see 'v2.1' above, the new binary is NOT running!");
     RCLCPP_INFO(get_logger(), "  Experiment : %s", experiment_id_.c_str());
     if (approach_speed_ > 1e-6) {
         RCLCPP_INFO(get_logger(), "  Scenario   : APPROACH (robot speed = %.2f m/s)", approach_speed_);
@@ -78,6 +142,18 @@ EvaluationNode::EvaluationNode()
     } else {
         RCLCPP_INFO(get_logger(), "  Scenario   : STATIC");
     }
+    RCLCPP_INFO(get_logger(), "  Targets    : %zu expected", targets_.size());
+    for (size_t i = 0; i < targets_.size(); ++i) {
+        RCLCPP_INFO(get_logger(), "    [%zu] angle=%.1f deg  d0=%.2f m",
+                    i, targets_[i].angle_deg, targets_[i].d0_m);
+    }
+    printRoiConfig();
+    RCLCPP_INFO(get_logger(), "  Match tol  : %.2f m (XY)  dz gate: %.2f m  target z: %.2f m",
+                match_tolerance_m_, match_max_dz_m_, expected_target_z_m_);
+    if (expected_stop_distance_m_ >= 0.0)
+        RCLCPP_INFO(get_logger(), "  Stop model : robot stops at %.2f m", expected_stop_distance_m_);
+    RCLCPP_INFO(get_logger(), "  Confirmation: %d frame(s)   Include coasted: %d",
+                confirmation_frames_, (int)include_coasted_);
     RCLCPP_INFO(get_logger(), "  Topics     : in=%s ground=%s obstacle=%s markers=%s",
         input_topic_.c_str(), ground_topic_.c_str(),
         obstacle_topic_.c_str(), markers_topic_.c_str());
@@ -104,6 +180,44 @@ EvaluationNode::EvaluationNode()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  چاپ پیکربندی ROI (پروتکل §۱ — باید در گزارش بازتولید شود)
+// ═══════════════════════════════════════════════════════════════════════════
+void EvaluationNode::printRoiConfig() const
+{
+    RCLCPP_INFO(get_logger(), "  ROI        : range [%.2f, %.2f] m | angle [%.1f, %.1f] deg "
+                              "| z [%.2f, %.2f] m",
+                roi_min_range_, roi_max_range_,
+                roi_min_angle_deg_, roi_max_angle_deg_,
+                roi_min_z_, roi_max_z_);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  ابزارهای ROI
+// ═══════════════════════════════════════════════════════════════════════════
+double EvaluationNode::pointRange(double x, double y)
+{
+    return std::hypot(x, y);
+}
+
+double EvaluationNode::pointAngleDeg(double x, double y)
+{
+    return std::atan2(y, x) * 180.0 / M_PI;   // 0 = محور +x (جلو)، + = چپ/CCW
+}
+
+bool EvaluationNode::markerInRoi(double x, double y, double z,
+                                 double min_r, double max_r,
+                                 double min_ang_deg, double max_ang_deg,
+                                 double min_z, double max_z)
+{
+    const double r   = pointRange(x, y);
+    const double ang = pointAngleDeg(x, y);
+    if (r < min_r || r > max_r) return false;
+    if (ang < min_ang_deg || ang > max_ang_deg) return false;
+    if (z < min_z || z > max_z) return false;
+    return true;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  باز کردن فایل‌های CSV خروجی
 // ═══════════════════════════════════════════════════════════════════════════
 void EvaluationNode::openCsvFiles()
@@ -117,8 +231,12 @@ void EvaluationNode::openCsvFiles()
     f_summary_.open(table_path, std::ios::app);
 
     f_frames_.open(exp_dir_ + "/frames.csv");
-    f_frames_ << "stamp_sec,n_input,n_ground,n_obstacle,n_detections,latency_ms,"
-                 "expected_distance_m,det_range_m,range_err_m\n";
+    // raw_fp_points = تاپیک /obstacle_cloud (نقاط obstacle «قبل از خوشه‌بندی»)
+    // محدود به ROI؛ n_in_roi/n_matched/n_fp معیارهای مارکری پروتکل §۲-§۳
+    f_frames_ << "stamp_sec,n_input,n_ground,n_obstacle,raw_fp_points,"
+                 "n_detections,n_in_roi,n_matched,n_fp,latency_ms,"
+                 "expected_distance_m,det_range_m,range_err_m,"
+                 "cand_x,cand_y,cand_z,dxy_to_target,dz_to_target\n";
 
     f_timing_.open(exp_dir_ + "/timing.csv");
     f_timing_ << "stamp_sec,pipeline_latency_ms\n";
@@ -269,83 +387,240 @@ void EvaluationNode::processFrame(
     pcl::fromROSMsg(ground->msg, *pred_ground);
     if (obstacle) pcl::fromROSMsg(obstacle->msg, *pred_obstacle);
 
-    // ── شمارش مارکرهای CUBE (مانع‌های تشخیص‌داده‌شده در این فریم) ──────────
+    // ── شمارش مارکرهای CUBE (کاندیدهای تشخیص در این فریم) ─────────────────
+    // ساختار: (x, y, z, range) برای هر کاندید داخل ROI
+    struct Candidate { double x, y, z, r; };
+    std::vector<Candidate> candidates;
     int n_detections = 0;
     if (markers) {
         for (const auto& mk : markers->msg.markers) {
             if (mk.type != visualization_msgs::msg::Marker::CUBE ||
                 mk.action != visualization_msgs::msg::Marker::ADD) continue;
-            if (mk.ns.find("_ids")    != std::string::npos ||
+            if (mk.ns.find("_ids") != std::string::npos) continue;
+            if (!include_coasted_ &&
                 mk.ns.find("coasted") != std::string::npos) continue;
             n_detections++;
+            const double x = mk.pose.position.x;
+            const double y = mk.pose.position.y;
+            const double z = mk.pose.position.z;
+            if (markerInRoi(x, y, z,
+                            roi_min_range_, roi_max_range_,
+                            roi_min_angle_deg_, roi_max_angle_deg_,
+                            roi_min_z_, roi_max_z_)) {
+                candidates.push_back(Candidate{x, y, z,
+                    use_x_distance_ ? std::fabs(x) : pointRange(x, y)});
+            }
         }
     }
+    const long n_in_roi = static_cast<long>(candidates.size());
 
-    // ── فاصلهٔ مورد انتظار در این فریم ─────────────────────────────────────
-    // STATIC: فاصلهٔ nominal ثابت است.
-    // APPROACH: ربات با approach_speed به سمت مانع ثابت نزدیک می‌شود:
-    //     expected(t) = d0 − v·(t − t0)
-    // فریم‌هایی که ربات به مانع رسیده/عبور کرده (expected < 0.1m) از
-    // ارزیابی فاصله کنار گذاشته می‌شوند.
-    double expected_dist = std::numeric_limits<double>::quiet_NaN();
-    bool   dist_eval_on  = false;
-    if (distance_m_ != -1.0) {
+    // ── Raw false-positive points (قبل از خوشه‌بندی) ────────────────────────
+    // /obstacle_cloud = خروجی segmentation (نقاط non-ground) که مستقیم وارد
+    // مسیر خوشه‌بندی می‌شوند. شمارش نقاط داخل ROI معیار «حجم خام FP» است:
+    // هرچه بیشتر، فیلترهای بعدی (چگالی/خوشه/ابعاد) نقش بیشتری دارند.
+    long raw_fp_points = 0;
+    for (const auto& p : pred_obstacle->points) {
+        if (p.z < roi_min_z_ || p.z > roi_max_z_) continue;
+        const double r = pointRange(p.x, p.y);
+        if (r < roi_min_range_ || r > roi_max_range_) continue;
+        const double ang = pointAngleDeg(p.x, p.y);
+        if (ang < roi_min_angle_deg_ || ang > roi_max_angle_deg_) continue;
+        raw_fp_points++;
+    }
+
+    // ── موقعیت مورد انتظار هر هدف در این فریم ─────────────────────────────
+    // STATIC : (angle_i, d0_i)
+    // APPROACH: (angle_i, d0_i − v·(t−t0))
+    std::vector<double> expected_dist(targets_.size(),
+                                      std::numeric_limits<double>::quiet_NaN());
+    std::vector<bool>   target_evaluable(targets_.size(), false);
+    if (!targets_.empty()) {
         if (approach_speed_ > 1e-6) {
             if (first_input_stamp_sec_ < 0.0) first_input_stamp_sec_ = stamp_sec;
-            // t0 = لحظهٔ واقعی شروع حرکت (اگر داده شده)، نه اولین فریم پردازش‌شده
             const double t0_motion = (motion_start_time_ >= 0.0)
                                          ? motion_start_time_ : first_input_stamp_sec_;
             const double elapsed = std::max(0.0, stamp_sec - t0_motion);
-            expected_dist = distance_m_ - approach_speed_ * elapsed;
-            if (expected_dist < 0.0) expected_dist = 0.0;
-            dist_eval_on = (expected_dist >= 0.1);
+            for (size_t i = 0; i < targets_.size(); ++i) {
+                expected_dist[i] = targets_[i].d0_m - approach_speed_ * elapsed;
+                // مدل توقف: اگر ربات در فاصلهٔ معلومی می‌ایستد (odom فیک ادامه
+                // می‌دهد ولی ربات واقعی متوقف است)، expected روی همان فاصله می‌ماند
+                if (expected_stop_distance_m_ >= 0.0 &&
+                    expected_dist[i] < expected_stop_distance_m_) {
+                    expected_dist[i] = expected_stop_distance_m_;
+                }
+                if (expected_dist[i] < 0.0) expected_dist[i] = 0.0;
+                // فریم‌های انتهایی (مانع زیر ربات/عبور کرده) ارزیابی نمی‌شوند
+                target_evaluable[i] = (expected_dist[i] >= 0.1);
+            }
         } else {
-            expected_dist = distance_m_;
-            dist_eval_on  = true;
+            for (size_t i = 0; i < targets_.size(); ++i) {
+                expected_dist[i] = targets_[i].d0_m;
+                target_evaluable[i] = true;
+            }
         }
     }
 
-    // ── فاصلهٔ جسم از مارکرهای تشخیص ──────────────────────────────────────
-    // نزدیک‌ترین تشخیص به فاصلهٔ مورد انتظار گزارش می‌شود (میانگین همهٔ
-    // مارکرها با false positiveهای دور، بی‌معنی است).
-    double det_range = std::numeric_limits<double>::quiet_NaN();
-    if (n_detections > 0) {
-        std::vector<double> det_ranges;
-        det_ranges.reserve(n_detections);
-        for (const auto& mk : markers->msg.markers) {
-            if (mk.type != visualization_msgs::msg::Marker::CUBE ||
-                mk.action != visualization_msgs::msg::Marker::ADD) continue;
-            if (mk.ns.find("_ids")    != std::string::npos ||
-                mk.ns.find("coasted") != std::string::npos) continue;
-            // use_x_distance=true → فاصله فقط روی محور x (جهت جلو/عقب)،
-            // نه فاصلهٔ شعاعی از مبدأ base_link
-            det_ranges.push_back(use_x_distance_
-                ? static_cast<double>(mk.pose.position.x)
-                : std::hypot(mk.pose.position.x, mk.pose.position.y));
+    // ── تطبیق هدف↔کاندید (پروتکل §۲) ──────────────────────────────────────
+    // موقعیت مورد انتظار هدف در فریم base_link:
+    //   ex = d·cos(angle), ey = d·sin(angle), ez = 0 (پای جسم روی کف)
+    // هر کاندید حداکثر به یک هدف نسبت داده می‌شود (گرedy نزدیک‌ترین).
+    std::vector<bool> cand_matched(candidates.size(), false);
+    std::vector<bool> target_matched_now(targets_.size(), false);
+    long n_matched = 0;
+
+    {
+        // لیست (فاصلهٔ XY، target_idx, cand_idx) برای همهٔ جفت‌های ممکن.
+        // تطبیق در صفحهٔ XY با گیت جداگانهٔ ارتفاع: z مارکر = مرکز جعبهٔ OBB
+        // (≈ نیم‌ارتفاع جسم)، نه کف — پس dz نسبت به expected_target_z سنجیده
+        // می‌شود، نه نسبت به صفر.
+        struct Pair { double dist; size_t t; size_t c; };
+        std::vector<Pair> pairs;
+        for (size_t ti = 0; ti < targets_.size(); ++ti) {
+            if (!target_evaluable[ti]) continue;
+            const double th = targets_[ti].angle_deg * M_PI / 180.0;
+            const double ex = expected_dist[ti] * std::cos(th);
+            const double ey = expected_dist[ti] * std::sin(th);
+            for (size_t ci = 0; ci < candidates.size(); ++ci) {
+                const double dz = std::fabs(candidates[ci].z - expected_target_z_m_);
+                if (dz > match_max_dz_m_) continue;
+                const double dxy = std::hypot(candidates[ci].x - ex,
+                                              candidates[ci].y - ey);
+                if (dxy <= match_tolerance_m_)
+                    pairs.push_back(Pair{dxy, ti, ci});
+            }
         }
-        if (!det_ranges.empty()) {
-            if (dist_eval_on) {   // نزدیک‌ترین تشخیص به فاصلهٔ مورد انتظار
+        std::sort(pairs.begin(), pairs.end(),
+                  [](const Pair& a, const Pair& b) { return a.dist < b.dist; });
+        std::vector<bool> target_taken(targets_.size(), false);
+        for (const auto& pr : pairs) {
+            if (target_taken[pr.t] || cand_matched[pr.c]) continue;
+            target_taken[pr.t]  = true;
+            cand_matched[pr.c]  = true;
+            target_matched_now[pr.t] = true;
+            n_matched++;
+        }
+    }
+
+    // ── FP: کاندیدهای داخل ROI که به هدفی match نشدند (پروتکل §۳) ──────────
+    long n_fp = 0;
+    for (size_t ci = 0; ci < candidates.size(); ++ci)
+        if (!cand_matched[ci]) n_fp++;
+
+    // ── دیباگ تطبیق: نزدیک‌ترین کاندید به هدف ۰ + فواصلش ────────────────────
+    double dbg_x = std::numeric_limits<double>::quiet_NaN();
+    double dbg_y = std::numeric_limits<double>::quiet_NaN();
+    double dbg_z = std::numeric_limits<double>::quiet_NaN();
+    double dbg_dxy = std::numeric_limits<double>::quiet_NaN();
+    double dbg_dz  = std::numeric_limits<double>::quiet_NaN();
+    if (!targets_.empty() && target_evaluable[0] && !candidates.empty()) {
+        const double th = targets_[0].angle_deg * M_PI / 180.0;
+        const double ex = expected_dist[0] * std::cos(th);
+        const double ey = expected_dist[0] * std::sin(th);
+        double best = std::numeric_limits<double>::max();
+        for (const auto& cd : candidates) {
+            const double d = std::hypot(cd.x - ex, cd.y - ey);
+            if (d < best) {
+                best = d;
+                dbg_x = cd.x; dbg_y = cd.y; dbg_z = cd.z;
+                dbg_dxy = d;
+                dbg_dz  = std::fabs(cd.z - expected_target_z_m_);
+            }
+        }
+        if (debug_match_ && n_matched == 0) {
+            RCLCPP_INFO(get_logger(),
+                "[DBG-MATCH] t=%.3f expected=(%.3f,%.3f) nearest_cand=(%.3f,%.3f,%.3f) "
+                "dxy=%.3f (tol %.2f) dz=%.3f (tol %.2f)",
+                stamp_sec, ex, ey, dbg_x, dbg_y, dbg_z,
+                dbg_dxy, match_tolerance_m_, dbg_dz, match_max_dz_m_);
+        }
+    }
+
+    // ── تأیید زمانی تشخیص (پنجرهٔ confirmation_frames) ─────────────────────
+    // هدف در این فریم «تشخیص‌یافته» است اگر همین فریم یا
+    // confirmation_frames−1 فریم اخیر match داشته باشد. این جبران‌کنندهٔ
+    // تأخیر تأیید ترک (min_track_hits) در نود پردازش است.
+    int n_targets_confirmed = 0;
+    int n_targets_evaluable = 0;
+    for (size_t ti = 0; ti < targets_.size(); ++ti) {
+        if (!target_evaluable[ti]) continue;
+        n_targets_evaluable++;
+        auto& win = target_match_windows_[ti];
+        win.push_back(target_matched_now[ti]);
+        while (static_cast<int>(win.size()) > std::max(1, confirmation_frames_))
+            win.pop_front();
+        const bool confirmed = std::any_of(win.begin(), win.end(),
+                                           [](bool v) { return v; });
+        if (confirmed) n_targets_confirmed++;
+    }
+    const bool frame_evaluable = (n_targets_evaluable > 0);
+    const bool frame_detected  = frame_evaluable && (n_targets_confirmed > 0);
+    if (frame_evaluable) {
+        frames_evaluable_++;
+        if (frame_detected) frames_detected_++;
+        det_rate_per_frame_.push_back(
+            static_cast<double>(n_targets_confirmed) / n_targets_evaluable);
+    }
+    if (n_fp > 0) frames_with_fp_++;
+    total_matched_    += n_matched;
+    total_fp_markers_ += n_fp;
+
+    // ── فاصلهٔ مورد انتظار (ستون‌های قبلی، برای سازگاری) ───────────────────
+    // هدف ۰ به‌عنوان مرجع فاصله گزارش می‌شود.
+    double expected_dist_ref = std::numeric_limits<double>::quiet_NaN();
+    bool   dist_eval_on      = false;
+    if (!targets_.empty()) {
+        expected_dist_ref = expected_dist[0];
+        dist_eval_on      = target_evaluable[0];
+    } else if (distance_m_ != -1.0) {
+        expected_dist_ref = distance_m_;
+        dist_eval_on      = true;
+    }
+
+    // ── فاصلهٔ جسم از مارکرهای تشخیص ──────────────────────────────────────
+    // نزدیک‌ترین تشخیصِ match‌شده به فاصلهٔ مورد انتظار گزارش می‌شود.
+    double det_range = std::numeric_limits<double>::quiet_NaN();
+    {
+        std::vector<double> det_ranges;
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            if (!cand_matched[ci]) continue;
+            det_ranges.push_back(candidates[ci].r);
+        }
+        // اگر هدفِ قابل‌ارزیابی match نشده بود، نزدیک‌ترین کاندید به هدف ۰
+        if (det_ranges.empty() && dist_eval_on) {
+            const double th = targets_[0].angle_deg * M_PI / 180.0;
+            const double ex = expected_dist[0] * std::cos(th);
+            const double ey = expected_dist[0] * std::sin(th);
+            double best = std::numeric_limits<double>::max();
+            for (const auto& c : candidates) {
+                const double d = std::hypot(c.x - ex, c.y - ey);
+                if (d < best) { best = d; det_range = c.r; }
+            }
+            if (best == std::numeric_limits<double>::max())
+                det_range = std::numeric_limits<double>::quiet_NaN();
+        } else if (!det_ranges.empty()) {
+            if (dist_eval_on) {
                 det_range = *std::min_element(
                     det_ranges.begin(), det_ranges.end(),
                     [&](double a, double b) {
-                        return std::fabs(a - expected_dist) < std::fabs(b - expected_dist);
+                        return std::fabs(a - expected_dist_ref) < std::fabs(b - expected_dist_ref);
                     });
             } else {
-                // بدون فاصلهٔ مرجع: نزدیک‌ترین تشخیص به ربات معیار عملیاتی است
                 det_range = *std::min_element(det_ranges.begin(), det_ranges.end());
             }
         }
     }
-    // خطای فاصله نسبت به فاصلهٔ مورد انتظار (فقط وقتی هر دو معتبرند)
     const double range_err =
         (dist_eval_on && std::isfinite(det_range))
-            ? std::fabs(det_range - expected_dist)
+            ? std::fabs(det_range - expected_dist_ref)
             : std::numeric_limits<double>::quiet_NaN();
 
     frame_count_++;
     n_input_vec_.push_back(static_cast<long>(input->size()));
     n_ground_vec_.push_back(static_cast<long>(pred_ground->size()));
     n_obstacle_vec_.push_back(static_cast<long>(pred_obstacle->size()));
+    raw_fp_points_vec_.push_back(raw_fp_points);
+    n_in_roi_vec_.push_back(n_in_roi);
+    fp_count_per_frame_.push_back(static_cast<int>(n_fp));
     det_count_vec_.push_back(n_detections);
     if (std::isfinite(det_range)) {
         det_range_vec_.push_back(det_range);
@@ -357,10 +632,12 @@ void EvaluationNode::processFrame(
     }
     if (std::isfinite(range_err)) range_err_vec_.push_back(range_err);
 
+    // ── ردیف frames.csv ─────────────────────────────────────────────────────
     f_frames_ << std::fixed << std::setprecision(6)
               << stamp_sec << "," << input->size() << ","
               << pred_ground->size() << "," << pred_obstacle->size() << ","
-              << n_detections;
+              << raw_fp_points << ","
+              << n_detections << "," << n_in_roi << "," << n_matched << "," << n_fp;
 
     // ── latency: فاصله wall-clock رسیدن input تا رسیدن ground ─────────────
     // نکته: نمونه‌های منفی یعنی تحویل نامرتب زیر فشار صف DDS (ground قبل از
@@ -372,8 +649,8 @@ void EvaluationNode::processFrame(
         latency_invalid_n_++;
     }
     f_frames_ << "," << std::setprecision(3) << latency_ms;
-    if (distance_m_ != -1.0 && std::isfinite(expected_dist))
-        f_frames_ << "," << std::setprecision(3) << expected_dist;
+    if (distance_m_ != -1.0 && std::isfinite(expected_dist_ref))
+        f_frames_ << "," << std::setprecision(3) << expected_dist_ref;
     else
         f_frames_ << ",";
     if (std::isfinite(det_range))
@@ -381,9 +658,16 @@ void EvaluationNode::processFrame(
     else
         f_frames_ << ",";
     if (std::isfinite(range_err))
-        f_frames_ << "," << std::setprecision(3) << range_err << "\n";
+        f_frames_ << "," << std::setprecision(3) << range_err;
     else
-        f_frames_ << ",\n";
+        f_frames_ << ",";
+    if (std::isfinite(dbg_x)) {
+        f_frames_ << "," << std::setprecision(3)
+                  << dbg_x << "," << dbg_y << "," << dbg_z << ","
+                  << dbg_dxy << "," << dbg_dz << "\n";
+    } else {
+        f_frames_ << ",,,,,\n";
+    }
     f_frames_.flush();
 
     f_timing_ << std::fixed << std::setprecision(6)
@@ -414,16 +698,59 @@ void EvaluationNode::writeSummaryAndClose()
         return s / v.size();
     };
 
+    // ── معیارهای ROI/تشخیص/FP (پروتکل §۵) ──────────────────────────────────
+    const double detection_rate =
+        (frames_evaluable_ > 0)
+            ? 100.0 * static_cast<double>(frames_detected_) / frames_evaluable_
+            : std::numeric_limits<double>::quiet_NaN();
+    const double frame_fp_rate =
+        (frame_count_ > 0)
+            ? 100.0 * static_cast<double>(frames_with_fp_) / frame_count_
+            : std::numeric_limits<double>::quiet_NaN();
+    const double mean_frame_det_rate = eval::meanOf(det_rate_per_frame_);
+
     std::ostringstream s;
     s << "experiment_id: " << experiment_id_ << "\n"
       << "algorithm: " << (algorithm_.empty() ? "-" : algorithm_) << "\n"
       << "frames: " << frame_count_ << "\n"
+      << "\n[ROI definition - protocol §1]\n"
+      << std::fixed << std::setprecision(2)
+      << "range_m:        [" << roi_min_range_ << ", " << roi_max_range_ << "]\n"
+      << "angle_deg:      [" << roi_min_angle_deg_ << ", " << roi_max_angle_deg_ << "]\n"
+      << "z_m:            [" << roi_min_z_ << ", " << roi_max_z_ << "]\n"
+      << "match_tol_m:    " << match_tolerance_m_ << " (XY)\n"
+      << "match_max_dz_m: " << match_max_dz_m_ << "\n"
+      << "expected_z_m:   " << expected_target_z_m_ << "\n"
+      << "stop_dist_m:    " << expected_stop_distance_m_ << "\n"
+      << "confirmation:   " << confirmation_frames_ << " frame(s)\n"
+      << "include_coasted: " << (include_coasted_ ? 1 : 0) << "\n"
+      << "targets:        " << targets_.size() << " expected\n"
       << "\n[Frame statistics]\n"
       << std::fixed << std::setprecision(2)
       << "mean_input_points:    " << meanLong(n_input_vec_) << "\n"
       << "mean_ground_points:   " << meanLong(n_ground_vec_) << "\n"
       << "mean_obstacle_points: " << meanLong(n_obstacle_vec_) << "\n"
+      << "mean_raw_fp_points:   " << meanLong(raw_fp_points_vec_) << "\n"
       << "mean_detections:      " << meanInt(det_count_vec_) << "\n"
+      << "mean_in_roi:          " << meanLong(n_in_roi_vec_) << "\n"
+      << "mean_fp_markers:      " << meanInt(fp_count_per_frame_) << "\n"
+      << "\n[Detection / FP metrics - protocol §2-§4]\n"
+      << std::setprecision(2)
+      << "frames_evaluable:       " << frames_evaluable_ << "\n"
+      << "frames_detected:        " << frames_detected_ << "\n"
+      << "detection_rate_percent: "
+      << (std::isnan(detection_rate) ? std::string("-")
+                                     : std::to_string(detection_rate)) << "\n"
+      << "mean_frame_det_rate:    "
+      << (std::isnan(mean_frame_det_rate) ? std::string("-")
+                                          : std::to_string(mean_frame_det_rate * 100.0))
+      << " %\n"
+      << "frames_with_fp:         " << frames_with_fp_ << " / " << frame_count_ << "\n"
+      << "fp_rate_percent:        "
+      << (std::isnan(frame_fp_rate) ? std::string("-")
+                                    : std::to_string(frame_fp_rate)) << "\n"
+      << "total_fp_markers:       " << total_fp_markers_ << "\n"
+      << "total_target_matches:   " << total_matched_ << "\n"
       << "\n[Distance evaluation]\n";
     if (approach_speed_ > 1e-6) {
         s << "scenario:                 APPROACH (moving robot)\n"
@@ -473,12 +800,16 @@ void EvaluationNode::writeSummaryAndClose()
     summary_file.close();
 
     // ── ردیف جامع نتایج (جدول اصلی) ────────────────────────────────────────
+    // ستون‌های جدید: raw_fp_points_mean, det_rate_percent, fp_rate_percent
     if (f_summary_.is_open()) {
         if (!table_header_written_) {
             f_summary_ << "experiment_id,algorithm,sensor,scenario,distance_m,approach_speed_mps,frames,"
                           "mean_input_points,mean_ground_points,mean_obstacle_points,"
+                          "raw_fp_points_mean,"
                           "mean_detections,mean_det_range_m,mean_abs_range_err_m,"
                           "first_det_range_m,min_det_range_m,"
+                          "det_rate_percent,mean_frame_det_rate_percent,"
+                          "fp_rate_percent,total_fp_markers,"
                           "latency_mean_ms,latency_median_ms,latency_p95_ms,"
                           "latency_p99_ms,latency_max_ms,"
                           "seg_rt_mean_ms,seg_rt_median_ms,seg_rt_p95_ms,"
@@ -495,6 +826,7 @@ void EvaluationNode::writeSummaryAndClose()
                    << meanLong(n_input_vec_) << ","
                    << meanLong(n_ground_vec_) << ","
                    << meanLong(n_obstacle_vec_) << ","
+                   << meanLong(raw_fp_points_vec_) << ","
                    << meanInt(det_count_vec_) << ","
                    << eval::meanOf(det_range_vec_) << ","
                    << eval::meanOf(range_err_vec_) << ",";
@@ -504,6 +836,14 @@ void EvaluationNode::writeSummaryAndClose()
         } else {
             f_summary_ << ",,";
         }
+        f_summary_ << "," << std::setprecision(2)
+                   << (std::isnan(detection_rate) ? "" : std::to_string(detection_rate))
+                   << ","
+                   << (std::isnan(mean_frame_det_rate) ? ""
+                        : std::to_string(mean_frame_det_rate * 100.0))
+                   << ","
+                   << (std::isnan(frame_fp_rate) ? "" : std::to_string(frame_fp_rate))
+                   << "," << total_fp_markers_;
         if (std::isnan(t.mean)) f_summary_ << ",,,,,";
         else
             f_summary_ << "," << std::setprecision(3)
@@ -532,7 +872,6 @@ int main(int argc, char** argv)
     rclcpp::spin(node);
 
     node->writeSummaryAndClose();
-
     rclcpp::shutdown();
     return 0;
 }

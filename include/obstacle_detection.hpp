@@ -152,6 +152,14 @@ struct ObstacleParams {
     double wall_remove_min_height  = 0.5;   // [m] حداقل گستره قائم صفحه
     int    wall_remove_max_planes  = 2;     // حداکثر صفحه‌های پیاپی قابل حذف
     double wall_remove_max_tilt_deg = 25.0; // [deg] حداکثر انحراف نرمال صفحه از افق
+    // ── لایه‌برداری صفحهٔ افقی غالب (تودهٔ کفی misclassified) ───────────
+    bool   slab_peel_enable      = false;  // پیش‌فرض خاموش (پایدار)
+    double slab_peel_tol         = 0.06;   // [m] آستانهٔ فاصلهٔ inlier
+    double slab_peel_min_nz      = 0.90;   // حداقل |n.z| (افقی بودن)
+    int    slab_peel_min_inliers = 150;    // حداقل نقاط inlier (تودهٔ بزرگ)
+    double slab_peel_min_extent  = 0.8;    // [m] حداقل گسترهٔ درون‌صفحه‌ای
+    int    slab_peel_max_planes  = 1;      // حداکثر صفحه‌های افقی پیاپی
+    int    wall_rescue_min_remain = 0;    // حداقل نقاط باقیمانده برای نجات wallish (0=خاموش)
 
     // ── ردیابی زمانی ──────────────────────────────────────────────────────
     bool   enable_tracking = true;
@@ -262,6 +270,10 @@ private:
                            const OrientedBox& b) const;
     // حذف صفحه(های) عمودی غالب (دیوار) از خوشه؛ ایندکس‌های باقی‌مانده برمی‌گردد
     std::vector<int> peelWallPlanes(const pcl::PointCloud<PointT>::Ptr& cloud,
+                                    const std::vector<int>& indices) const;
+
+    // حذف صفحهٔ افقی غالب (تودهٔ کفی) از خوشه؛ ایندکس‌های باقی‌مانده (جسم)
+    std::vector<int> peelSlabPlanes(const pcl::PointCloud<PointT>::Ptr& cloud,
                                     const std::vector<int>& indices) const;
 
     pcl::search::KdTree<PointT>::Ptr tree_;
