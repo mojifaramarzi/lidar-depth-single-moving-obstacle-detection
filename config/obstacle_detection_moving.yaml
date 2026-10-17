@@ -41,7 +41,7 @@ ground_segmentation_fusion_node:
     fusion.depth_match_radius: 0.05             # [m] نسبت‌دادن نقطهٔ obstacle به منشأ سنسور
     fusion.depth_cluster_tolerance: 0.25        # [m] خوشه‌بندی نقاط obstacle دوربین
     fusion.depth_min_cluster_points: 3
-    fusion.depth_confirm_radius_xy: 0.45        # [m] شعاع تطابق XY (استاتیک: 0.35 — در حرکت عدم‌هم‌زمانی بیشتر است)
+    fusion.depth_confirm_radius_xy: 0.35        # ← از کانفیگ استاتیک (leo) — ⚠ در حرکت ممکن است خوشه‌های depth-only واقعی حذف شوند
     # ⚠️ اعتبارسنجی حرکتی (docs/EVALUATION_PROTOCOL.md §۷): اگر Detection Rate پایین آمد
     #    ولی raw_fp_points کم است، خوشه‌های depth-only واقعی در حال حذف‌اند → این مقدار را
     #    با گام ۰٫۰۵ بالا ببر تا matches لیداری پیدا شوند؛ اگر FP بالا رفت، پایین ببر.
@@ -104,21 +104,22 @@ ground_segmentation_fusion_node:
 
     # ── اندازه کلاستر ───────────────────────────────────────
     obs.min_cluster_size: 10
-    obs.far_min_cluster_size: 4
-    obs.far_range: 15.0
+    obs.far_min_cluster_size: 3        # ← از کانفیگ استاتیک (leo)
+    obs.far_range: 2.5        # ← از کانفیگ استاتیک (leo)
     obs.max_cluster_size: 100000
 
     # ── فیلتر ابعادی ────────────────────────────────────────
-    obs.min_obstacle_height: 0.10
+    obs.min_obstacle_height: 0.04        # ← از کانفیگ استاتیک (leo)
     # ارتفاع نسبت به کف: اجسام مسطح نیمه‌بلعیده در زمین با ضخامت OBB
     # دست‌کم سنجیده می‌شدند؛ حالا ارتفاع = بالاترین نقطه − floor_z
     obs.use_floor_height_gate: true
     obs.floor_z: 0.0
     # رمپ ارتفاع با فاصله (-1 = غیرفعال؛ برای سرکوب نویز کف دور: 0.15 و range 5.0)
-    obs.min_obstacle_height_far: -1.0
-    obs.height_far_range: 5.0
+    obs.min_obstacle_height_far: 0.02        # ← از کانفیگ استاتیک (leo)
+    obs.height_far_range: 3.0        # ← از کانفیگ استاتیک (leo)
     obs.max_obstacle_height: 0.50
-    obs.max_obstacle_width: 1.00
+    # ── ۸ پارامتر مشترک، همگام‌سازی‌شده با کانفیگ استاتیک (leo) در ۲۰۲۶-۱۰-۱۷ ──
+    obs.max_obstacle_width: 1.50        # ← از کانفیگ استاتیک (leo) — ⚠ خطر: قطعات دیوار w~0.5-0.9 از dims رد می‌شوند، FP بالا می‌رود
     obs.max_obstacle_volume: 1.0
     obs.wall_aspect_ratio: 3.0
     obs.wall_min_width: 1.0
@@ -182,7 +183,7 @@ ground_segmentation_fusion_node:
     obs.enable_tracking: true
     obs.tracking_gate: 0.8
     obs.track_max_age: 5
-    obs.min_track_hits: 2        # تأیید زمانی: حذف جعبه‌های شبح تک‌فریمی
+    obs.min_track_hits: 1        # ← از کانفیگ استاتیک (leo) — ⚠ خطر: جعبه‌های شبح تک‌فریمی برمی‌گردند
     # ⚠️ نکتهٔ معیار (پروتکل §۲): تأخیر این تأیید در ارزیابی با
     #    confirmation_frames (پیش‌فرض ۲ = همین مقدار) جبران می‌شود —
     #    پس Detection Rate فریمی تحت تأثیر نمی‌گیرد. اگر خواستی hits=1،

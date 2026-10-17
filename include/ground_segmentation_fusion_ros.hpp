@@ -227,6 +227,14 @@ private:
     std::string passthrough2_field_;
     double passthrough2_min_;
     double passthrough2_max_;
+    // ── پاس‌تروی داینامیک x (پنجرهٔ ثابت در فریم world) ──────────────
+    bool   passthrough2_dynamic_ = false;  // مرز دورِ x با سرعت ربات حرکت کند
+    double passthrough2_dyn_speed_ = 0.5;  // [m/s] سرعت ربات
+    double passthrough2_dyn_t0_ = -1.0;    // [s] زمان شروع حرکت (دامنهٔ ref-stamp؛ <0 = اولین فریم)
+    double passthrough2_dyn_d0_ = 2.9;     // [m] فاصلهٔ اولیهٔ مانع از ربات
+    double passthrough2_dyn_stop_ = 0.9;   // [m] فاصلهٔ توقف ربات از مانع (کف bound)
+    double passthrough2_dyn_margin_ = 0.3; // [m] حاشیهٔ اطمینان پشت مانع
+    double first_ref_sec_ = -1.0;          // stamp اولین فریم پردازش‌شده (حالت t0 خودکار)
     bool   use_passthrough3_;      // فیلتر ۳
     std::string passthrough3_field_;
     double passthrough3_min_;

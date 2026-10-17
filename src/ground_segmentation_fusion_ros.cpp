@@ -218,6 +218,12 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     declare_parameter("fusion.passthrough2_field", std::string("x"));
     declare_parameter("fusion.passthrough2_min", -1000.0);
     declare_parameter("fusion.passthrough2_max",  1000.0);
+    declare_parameter("fusion.passthrough2_dynamic", false);
+    declare_parameter("fusion.passthrough2_dyn_speed", 0.5);
+    declare_parameter("fusion.passthrough2_dyn_t0", -1.0);
+    declare_parameter("fusion.passthrough2_dyn_d0", 2.9);
+    declare_parameter("fusion.passthrough2_dyn_stop", 0.9);
+    declare_parameter("fusion.passthrough2_dyn_margin", 0.3);
     declare_parameter("fusion.use_passthrough3", false);
     declare_parameter("fusion.passthrough3_field", std::string("y"));
     declare_parameter("fusion.passthrough3_min", -1000.0);
@@ -260,6 +266,12 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     get_parameter("fusion.passthrough2_field", passthrough2_field_);
     get_parameter("fusion.passthrough2_min", passthrough2_min_);
     get_parameter("fusion.passthrough2_max", passthrough2_max_);
+    get_parameter("fusion.passthrough2_dynamic", passthrough2_dynamic_);
+    get_parameter("fusion.passthrough2_dyn_speed", passthrough2_dyn_speed_);
+    get_parameter("fusion.passthrough2_dyn_t0", passthrough2_dyn_t0_);
+    get_parameter("fusion.passthrough2_dyn_d0", passthrough2_dyn_d0_);
+    get_parameter("fusion.passthrough2_dyn_stop", passthrough2_dyn_stop_);
+    get_parameter("fusion.passthrough2_dyn_margin", passthrough2_dyn_margin_);
     get_parameter("fusion.use_passthrough3", use_passthrough3_);
     get_parameter("fusion.passthrough3_field", passthrough3_field_);
     get_parameter("fusion.passthrough3_min", passthrough3_min_);
@@ -738,9 +750,29 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     if (use_passthrough_)
         fused_cropped = applyPassThrough(fused_cropped,
             passthrough_field_, passthrough_min_, passthrough_max_);
-    if (use_passthrough2_)
+    if (use_passthrough2_) {
+        // ── پاس‌تروی داینامیک x: مرز دور دنبال‌کنندهٔ سرعت ربات ─────────
+        // در فریم world این پنجره ثابت می‌ماند: تودهٔ پشت مانع از فریم ۱
+        // حذف می‌شود (sign و دیوار/رمپ در world ثابت‌اند ولی در base_link
+        // با هم حرکت می‌کنند).
+        double p2_min_dyn = passthrough2_min_;
+        if (passthrough2_dynamic_) {
+            const double t_now = ref_stamp.seconds();
+            if (first_ref_sec_ < 0.0) first_ref_sec_ = t_now;
+            const double t0 = (passthrough2_dyn_t0_ >= 0.0)
+                                  ? passthrough2_dyn_t0_ : first_ref_sec_;
+            const double elapsed = std::max(0.0, t_now - t0);
+            const double d = std::max(passthrough2_dyn_stop_,
+                passthrough2_dyn_d0_ - passthrough2_dyn_speed_ * elapsed);
+            p2_min_dyn = -(d + passthrough2_dyn_margin_);
+            if (p2_min_dyn > passthrough2_max_) p2_min_dyn = passthrough2_max_;
+            RCLCPP_INFO(get_logger(),
+                "[FUSION] PassThrough x dynamic: [%.2f, %.2f] (d=%.2f)",
+                p2_min_dyn, passthrough2_max_, d);
+        }
         fused_cropped = applyPassThrough(fused_cropped,
-            passthrough2_field_, passthrough2_min_, passthrough2_max_);
+            passthrough2_field_, p2_min_dyn, passthrough2_max_);
+    }
     if (use_passthrough3_)
         fused_cropped = applyPassThrough(fused_cropped,
             passthrough3_field_, passthrough3_min_, passthrough3_max_);
