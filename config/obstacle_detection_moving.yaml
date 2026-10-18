@@ -51,6 +51,7 @@ ground_segmentation_fusion_node:
     # ── CSF ─────────────────────────────────────────────────
     csf.invert_z: false
     csf.class_threshold: 0.30
+    csf.low_band_min: 0.04        # ← همگام با static leo — بازیابی اجسام کوتاه
 
     # ── GEM ─────────────────────────────────────────────────
     gem.invert_z: false

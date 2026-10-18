@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <limits>
 #include <numeric>
+#include <array>
 #include <algorithm>
 
 using PointT = pcl::PointXYZ;
@@ -49,7 +50,10 @@ public:
     pcl::PointCloud<PointT>::Ptr voxelDownsample(const pcl::PointCloud<PointT>::Ptr& input);
     void applyPassThrough(const pcl::PointCloud<PointT>::Ptr& input, pcl::PointCloud<PointT>::Ptr& filtered, pcl::PointCloud<PointT>::Ptr& rejected);
     void applyRadiusOutlierRemoval(const pcl::PointCloud<PointT>::Ptr& input, pcl::PointCloud<PointT>::Ptr& clean, pcl::PointCloud<PointT>::Ptr& rejected);
-    void runRANSAC(const pcl::PointCloud<PointT>::Ptr& input, pcl::PointCloud<PointT>::Ptr& ground_out, pcl::PointCloud<PointT>::Ptr& obstacle_out);
+    void runRANSAC(const pcl::PointCloud<PointT>::Ptr& input,
+                   pcl::PointCloud<PointT>::Ptr& ground_out,
+                   pcl::PointCloud<PointT>::Ptr& obstacle_out,
+                   std::array<float,4>* plane_coeffs = nullptr);
     void mergeClouds(pcl::PointCloud<PointT>::Ptr& ground_final,
                      pcl::PointCloud<PointT>::Ptr& obstacle_final,
                      const pcl::PointCloud<PointT>::Ptr& ground_in_obstacle,
@@ -78,6 +82,12 @@ public:
         double time_step        = 0.65;
         double class_threshold  = 0.3;
         int    iterations       = 500;
+
+        // ── Low-band recovery (همگام‌سازی با static leo) ─────────────
+        // CSF با class_threshold اجسام کوتاه را زمین می‌گیرد؛ نقاطِ «زمین»
+        // که به‌اندازهٔ [low_band_min, class_threshold) بالاتر از صفحهٔ
+        // کفِ RANSAC1‌اند، جسم کوتاه‌اند و به obstacle برمی‌گردند. 0=خاموش.
+        double low_band_min = 0.0;
 
         // ── Normal filter ──────────────────────────────────────────────────
         int    normal_k_search    = 30;
@@ -119,6 +129,10 @@ private:
     pcl::PointCloud<PointT>::Ptr cloud_clean_          = pcl::PointCloud<PointT>::Ptr(new pcl::PointCloud<PointT>);
     pcl::PointCloud<PointT>::Ptr outlier_rejected_     = pcl::PointCloud<PointT>::Ptr(new pcl::PointCloud<PointT>);
     pcl::PointCloud<PointT>::Ptr ground_in_obstacle_   = pcl::PointCloud<PointT>::Ptr(new pcl::PointCloud<PointT>);
+
+    // ── صفحهٔ کفِ آخرین RANSAC1 — مرجع low-band recovery ──────────────
+    bool                has_floor_plane_  = false;
+    std::array<float,4> last_floor_plane_ = {0.f, 0.f, 1.f, 0.f};
 };
 
 

@@ -185,7 +185,8 @@ void GroundSegmentation::applyRadiusOutlierRemoval(
 void GroundSegmentation::runRANSAC(
     const pcl::PointCloud<PointT>::Ptr& input,
     pcl::PointCloud<PointT>::Ptr&       ground_out,
-    pcl::PointCloud<PointT>::Ptr&       obstacle_out)
+    pcl::PointCloud<PointT>::Ptr&       obstacle_out,
+    std::array<float,4>*                plane_coeffs)
 {
     pcl::SACSegmentation<PointT>  seg;
     pcl::PointIndices::Ptr        inliers(new pcl::PointIndices);
@@ -225,6 +226,11 @@ void GroundSegmentation::runRANSAC(
     }
 
     std::cout << "[CSF] RANSAC plane: [" << a << " " << b << " " << c << " " << d << "]" << std::endl;
+    if (plane_coeffs)
+    {
+        (*plane_coeffs)[0] = a/norm; (*plane_coeffs)[1] = b/norm;
+        (*plane_coeffs)[2] = c/norm; (*plane_coeffs)[3] = d/norm;
+    }
 
     ground_out->reserve(input->size());
     obstacle_out->reserve(input->size());
@@ -360,7 +366,11 @@ void GroundSegmentation::process(
 
     // ── مرحله ۶: RANSAC اول ───────────────────────────────────────────────
     if (params.enable_ransac1) {
-        runRANSAC(cloud_clean_, final_output.ground, ransac1_output.obstacle);
+        std::array<float,4> floor_plane{0.f, 0.f, 1.f, 0.f};
+        runRANSAC(cloud_clean_, final_output.ground, ransac1_output.obstacle, &floor_plane);
+        // صفحهٔ RANSAC1 = کفِ باقی‌مانده → مرجع low-band recovery
+        last_floor_plane_ = floor_plane;
+        has_floor_plane_  = true;
         *ransac1_output.ground = *final_output.ground;
     } else {
         *final_output.ground   = *cloud_clean_;
@@ -385,6 +395,37 @@ void GroundSegmentation::process(
                 ground_in_obstacle_, passthrough_rejected_, outlier_rejected_,
                 obstacle_csf_, normal_obstacle_,
                 ransac2_output.obstacle);
+
+    // ── low-band recovery: بازیابی اجسام کوتاه (همگام با static leo) ────
+    if (params.low_band_min > 0.0 && has_floor_plane_ &&
+        !final_output.ground->empty())
+    {
+        const float a = last_floor_plane_[0], b = last_floor_plane_[1],
+                    c = last_floor_plane_[2], d = last_floor_plane_[3];
+        const float lo = static_cast<float>(params.low_band_min);
+        const float hi = static_cast<float>(params.class_threshold);
+
+        pcl::PointCloud<PointT>::Ptr recovered(new pcl::PointCloud<PointT>);
+        pcl::PointCloud<PointT>::Ptr still_ground(new pcl::PointCloud<PointT>);
+        recovered->reserve(final_output.ground->size()/20 + 16);
+        still_ground->reserve(final_output.ground->size());
+
+        for (const auto& p : final_output.ground->points) {
+            const float dist = a*p.x + b*p.y + c*p.z + d;   // صفحه نرمال‌شده
+            if (dist >= lo && dist < hi) recovered->points.push_back(p);
+            else                         still_ground->points.push_back(p);
+        }
+        recovered->width = static_cast<uint32_t>(recovered->points.size());
+        recovered->height = 1;
+        still_ground->width = static_cast<uint32_t>(still_ground->points.size());
+        still_ground->height = 1;
+
+        *final_output.ground = *still_ground;
+        *final_output.obstacle += *recovered;
+
+        std::cout << "[CSF] low-band recovery [" << lo << ", " << hi
+                  << ") m: +" << recovered->size() << " pts -> obstacle" << std::endl;
+    }
 }
 
 

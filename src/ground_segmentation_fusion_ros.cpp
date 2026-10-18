@@ -23,6 +23,7 @@ void CSFFusionPlugin::declareParameters(rclcpp::Node* node)
     node->declare_parameter("csf.rigidness",           p.rigidness);
     node->declare_parameter("csf.time_step",           p.time_step);
     node->declare_parameter("csf.class_threshold",     p.class_threshold);
+    node->declare_parameter("csf.low_band_min", p.low_band_min);
     node->declare_parameter("csf.iterations",          p.iterations);
     node->declare_parameter("csf.normal_k_search",     p.normal_k_search);
     node->declare_parameter("csf.normal_z_threshold",  p.normal_z_threshold);
@@ -53,6 +54,7 @@ void CSFFusionPlugin::fetchParameters(rclcpp::Node* node)
     node->get_parameter("csf.rigidness",           p.rigidness);
     node->get_parameter("csf.time_step",           p.time_step);
     node->get_parameter("csf.class_threshold",     p.class_threshold);
+    node->get_parameter("csf.low_band_min", p.low_band_min);
     node->get_parameter("csf.iterations",          p.iterations);
     node->get_parameter("csf.normal_k_search",     p.normal_k_search);
     node->get_parameter("csf.normal_z_threshold",  p.normal_z_threshold);
