@@ -684,6 +684,17 @@ void EvaluationNode::writeSummaryAndClose()
     const eval::TimingSummary t   = eval::summarizeTimings(latency_ms_vec_);
     const eval::TimingSummary srt = eval::summarizeTimings(seg_rt_ms_vec_);
 
+    // ── مقایسهٔ FP: قبل و بعد از خوشه‌بندی (خواستهٔ سوپروایزر) ─────────
+    std::vector<double> raw_d(raw_fp_points_vec_.begin(), raw_fp_points_vec_.end());
+    std::vector<double> fp_d(fp_count_per_frame_.begin(), fp_count_per_frame_.end());
+    const eval::TimingSummary raw_s = eval::summarizeTimings(raw_d);
+    const eval::TimingSummary fp_s  = eval::summarizeTimings(fp_d);
+    const double cleaning_factor =
+        (fp_s.mean > 1e-9) ? (raw_s.mean / fp_s.mean)
+                           : std::numeric_limits<double>::infinity();
+    long frames_raw_fp_ = 0;
+    for (long v : raw_fp_points_vec_) if (v > 0) frames_raw_fp_++;
+
     // میانگین تعداد نقاط/تشخیص‌ها روی فریم‌ها
     auto meanLong = [](const std::vector<long>& v) -> double {
         if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
@@ -751,6 +762,19 @@ void EvaluationNode::writeSummaryAndClose()
                                     : std::to_string(frame_fp_rate)) << "\n"
       << "total_fp_markers:       " << total_fp_markers_ << "\n"
       << "total_target_matches:   " << total_matched_ << "\n"
+      << "\n[FP comparison - pre vs post clustering (supervisor)]\n"
+      << std::fixed << std::setprecision(2)
+      << "raw_fp_points/frame (pre-clustering):  mean " << raw_s.mean
+      << " | median " << raw_s.median << " | max " << raw_s.max_v << "\n"
+      << "fp_markers/frame (post-clustering):    mean " << fp_s.mean
+      << " | median " << fp_s.median << " | max " << fp_s.max_v << "\n"
+      << "clustering cleaning: "
+      << (std::isinf(cleaning_factor)
+              ? std::string("inf (zero FP post-clustering)")
+              : std::to_string(cleaning_factor) + "x fewer FP (-"
+                + std::to_string(100.0 * (1.0 - 1.0 / cleaning_factor)) + "%)")
+      << " | frames_with_raw_fp>0: " << frames_raw_fp_
+      << " / " << frame_count_ << "\n"
       << "\n[Distance evaluation]\n";
     if (approach_speed_ > 1e-6) {
         s << "scenario:                 APPROACH (moving robot)\n"
@@ -799,6 +823,23 @@ void EvaluationNode::writeSummaryAndClose()
     summary_file << s.str();
     summary_file.close();
 
+    // ── جدول FP: قبل/بعد خوشه‌بندی (خواستهٔ سوپروایزر) ────────────────
+    double raw_total = 0.0;
+    for (long v : raw_fp_points_vec_) raw_total += static_cast<double>(v);
+    std::ofstream fp_table(exp_dir_ + "/fp_summary.csv");
+    fp_table << "metric,pre_clustering,post_clustering\n"
+             << std::fixed << std::setprecision(3)
+             << "per_frame_mean," << raw_s.mean << "," << fp_s.mean << "\n"
+             << "per_frame_median," << raw_s.median << "," << fp_s.median << "\n"
+             << "per_frame_max," << raw_s.max_v << "," << fp_s.max_v << "\n"
+             << "total," << raw_total << "," << total_fp_markers_ << "\n"
+             << "rate_percent_frames_with_any,"
+             << (frame_count_ > 0 ? 100.0 * frames_raw_fp_ / frame_count_ : 0.0)
+             << "," << (std::isnan(frame_fp_rate) ? -1.0 : frame_fp_rate) << "\n"
+             << "cleaning_factor_x,"
+             << (std::isinf(cleaning_factor) ? -1.0 : cleaning_factor) << ",\n";
+    fp_table.close();
+
     // ── ردیف جامع نتایج (جدول اصلی) ────────────────────────────────────────
     // ستون‌های جدید: raw_fp_points_mean, det_rate_percent, fp_rate_percent
     if (f_summary_.is_open()) {
@@ -809,7 +850,7 @@ void EvaluationNode::writeSummaryAndClose()
                           "mean_detections,mean_det_range_m,mean_abs_range_err_m,"
                           "first_det_range_m,min_det_range_m,"
                           "det_rate_percent,mean_frame_det_rate_percent,"
-                          "fp_rate_percent,total_fp_markers,"
+                          "fp_rate_percent,total_fp_markers,fp_markers_mean,fp_cleaning_factor_x,"
                           "latency_mean_ms,latency_median_ms,latency_p95_ms,"
                           "latency_p99_ms,latency_max_ms,"
                           "seg_rt_mean_ms,seg_rt_median_ms,seg_rt_p95_ms,"
@@ -843,7 +884,10 @@ void EvaluationNode::writeSummaryAndClose()
                         : std::to_string(mean_frame_det_rate * 100.0))
                    << ","
                    << (std::isnan(frame_fp_rate) ? "" : std::to_string(frame_fp_rate))
-                   << "," << total_fp_markers_;
+                   << "," << total_fp_markers_
+                   << "," << std::setprecision(2) << meanInt(fp_count_per_frame_)
+                   << "," << std::setprecision(1)
+                   << (std::isinf(cleaning_factor) ? -1.0 : cleaning_factor);
         if (std::isnan(t.mean)) f_summary_ << ",,,,,";
         else
             f_summary_ << "," << std::setprecision(3)
