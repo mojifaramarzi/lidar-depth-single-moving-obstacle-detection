@@ -58,6 +58,7 @@ ground_segmentation_fusion_node:
     gem.lidar_height: 0.4
     gem.cell_size: 0.15
     gem.th_ground: 0.10
+    gem.low_band_min: 0.0        # ← برای اجسامِ کوتاه: 0.03-0.05
     gem.th_height_diff: 0.30
     gem.min_cell_points: 1
     gem.smooth_radius: 1
@@ -78,6 +79,7 @@ ground_segmentation_fusion_node:
     gpf.num_lpr: 200
     gpf.th_seeds: 0.40
     gpf.th_dist: 0.10
+    gpf.low_band_min: 0.0        # ← برای اجسامِ کوتاه: 0.03-0.05
     gpf.normal_k_search: 30
     gpf.normal_z_threshold: 0.85
     gpf.voxel_leaf_x: 0.05

@@ -184,6 +184,9 @@ public:
         // ── GEM ────────────────────────────────────────────────────────────
         float cell_size       = 0.15f;  // [m] اندازه هر سلول شبکه
         float th_ground       = 0.15f;  // [m] حداکثر فاصله از سطح تخمینی زمین
+    // ── low-band recovery (همگام با CSF): نقاطِ باند [low_band_min, th_ground)
+    // که «زمین» تشخیص داده شده‌اند، اجسامِ کوتاهِ روی کف‌اند → obstacle. 0=خاموش
+    float low_band_min    = 0.0f;
         float th_height_diff  = 0.30f;  // [m] اختلاف ارتفاع مجاز داخل یک سلول
         int   min_cell_points = 1;      //     حداقل نقطه برای معتبر بودن سلول
         int   smooth_radius   = 1;      //     شعاع صاف‌سازی نقشه ارتفاعی
@@ -262,6 +265,9 @@ public:
                                   //     محاسبه می‌شود؛ فقط برای سازگاری نگه‌داشته شده)
         float th_seeds  = 0.40f;  // [m] آستانه پایین‌تر از LPR برای انتخاب seed
         float th_dist   = 0.20f;  // [m] حداکثر فاصله از صفحه → زمین
+    // ── low-band recovery: نقاطِ باند [low_band_min, th_dist) نزدیکِ صفحهٔ GPF
+    // اجسامِ کوتاه‌اند → obstacle. 0=خاموش
+    float low_band_min = 0.0f;
 
         // ── Normal filter ──────────────────────────────────────────────────
         int   normal_k_search    = 30;

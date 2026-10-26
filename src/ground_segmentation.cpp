@@ -642,6 +642,9 @@ void GEMSegmentation::runGEM(
     // شعاع جستجو برای interpolation: ۳ برابر شعاع صاف‌سازی
     const int interp_radius = std::max(2, params.smooth_radius * 3);
 
+    // ابرِ موقتِ باندِ پایین (اجسام کوتاهِ روی کف)
+    pcl::PointCloud<PointT>::Ptr low_band_out(new pcl::PointCloud<PointT>);
+
     for (const auto& p : input->points)
     {
         GridKey key = toGridKey(p.x, p.y);
@@ -661,10 +664,21 @@ void GEMSegmentation::runGEM(
             interp_count++;
 
         float dist = std::fabs(p.z - elevation);
-        if (dist < params.th_ground)
+        if (params.low_band_min > 0.0f &&
+            dist >= params.low_band_min && dist < params.th_ground)
+            low_band_out->points.push_back(p);   // جسم کوتاه روی کف
+        else if (dist < params.th_ground)
             ground_out->points.push_back(p);
         else
             obstacle_out->points.push_back(p);
+    }
+
+    // low-band recovery (همگام با CSF): باند [low_band_min, th_ground) → obstacle
+    if (!low_band_out->empty()) {
+        *obstacle_out += *low_band_out;
+        std::cout << "[GEM] low-band recovery [" << params.low_band_min << ", "
+                  << params.th_ground << ") m: +" << low_band_out->size()
+                  << " pts -> obstacle" << std::endl;
     }
 
     std::cout << "[GEM] زمین: " << ground_out->size()
@@ -1019,13 +1033,25 @@ void GPFSegmentation::runGPF(
     ground_out->reserve(input->size());
     obstacle_out->reserve(input->size());
 
+    pcl::PointCloud<PointT>::Ptr low_band_out(new pcl::PointCloud<PointT>);
     for (const auto& p : input->points)
     {
         float dist = std::fabs(normal.dot(Eigen::Vector3f(p.x, p.y, p.z)) + d);
-        if (dist < params.th_dist)
+        if (params.low_band_min > 0.0f &&
+            dist >= params.low_band_min && dist < params.th_dist)
+            low_band_out->points.push_back(p);   // جسم کوتاه روی کف
+        else if (dist < params.th_dist)
             ground_out->points.push_back(p);
         else
             obstacle_out->points.push_back(p);
+    }
+
+    // low-band recovery (همگام با CSF): باند [low_band_min, th_dist) → obstacle
+    if (!low_band_out->empty()) {
+        *obstacle_out += *low_band_out;
+        std::cout << "[GPF] low-band recovery [" << params.low_band_min << ", "
+                  << params.th_dist << ") m: +" << low_band_out->size()
+                  << " pts -> obstacle" << std::endl;
     }
 
     ground_out->width    = ground_out->points.size();

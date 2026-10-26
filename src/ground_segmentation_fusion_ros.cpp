@@ -198,6 +198,9 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     //    تبدیل می‌شود؛ پس نام‌گذاری frame در درایورها باید مطابق لانچ باشد.
     declare_parameter("algorithm",       std::string("csf"));
     declare_parameter("lidar1_topic",    std::string("/airy1/points"));
+    declare_parameter("fusion.enable_lidar1", true);
+    declare_parameter("fusion.enable_lidar2", true);
+    declare_parameter("fusion.enable_depth",  true);
     declare_parameter("lidar2_topic",    std::string("/airy2/points"));
     declare_parameter("depth_topic",     std::string("/camera/camera/depth/color/points"));
     declare_parameter("target_frame",    std::string("base_link"));
@@ -247,6 +250,9 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
 
     get_parameter("algorithm",       algorithm_name_);
     get_parameter("lidar1_topic",    lidar1_topic_);
+    get_parameter("fusion.enable_lidar1", enable_lidar1_);
+    get_parameter("fusion.enable_lidar2", enable_lidar2_);
+    get_parameter("fusion.enable_depth",  enable_depth_);
     get_parameter("lidar2_topic",    lidar2_topic_);
     get_parameter("depth_topic",     depth_topic_);
     get_parameter("target_frame",    target_frame_);
@@ -323,17 +329,21 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     seg_runtime_pub_      = create_publisher<std_msgs::msg::Float64>("/seg_runtime_ms", 100);
 
     // ── Subscribers ──────────────────────────────────────────────────────
-    lidar1_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        lidar1_topic_, rclcpp::QoS(10).reliable(),
-        std::bind(&GroundSegmentationFusionNode::lidar1Callback, this, std::placeholders::_1));
+    // subscribe فقط برای سنسورهای فعال (غیرفعال = هیچ پیامی مصرف نمی‌شود)
+    if (enable_lidar1_)
+        lidar1_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+            lidar1_topic_, rclcpp::QoS(10).reliable(),
+            std::bind(&GroundSegmentationFusionNode::lidar1Callback, this, std::placeholders::_1));
 
-    lidar2_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        lidar2_topic_, rclcpp::QoS(10).reliable(),
-        std::bind(&GroundSegmentationFusionNode::lidar2Callback, this, std::placeholders::_1));
+    if (enable_lidar2_)
+        lidar2_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+            lidar2_topic_, rclcpp::QoS(10).reliable(),
+            std::bind(&GroundSegmentationFusionNode::lidar2Callback, this, std::placeholders::_1));
 
-    depth_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        depth_topic_, rclcpp::QoS(10).reliable(),
-        std::bind(&GroundSegmentationFusionNode::depthCallback, this, std::placeholders::_1));
+    if (enable_depth_)
+        depth_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+            depth_topic_, rclcpp::QoS(10).reliable(),
+            std::bind(&GroundSegmentationFusionNode::depthCallback, this, std::placeholders::_1));
 
     auto& op = obstacle_detector_.params;
     RCLCPP_INFO(get_logger(), "================================================");
@@ -344,6 +354,9 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     RCLCPP_INFO(get_logger(), "  LiDAR 2 topic : %s", lidar2_topic_.c_str());
     RCLCPP_INFO(get_logger(), "  Depth topic   : %s", depth_topic_.c_str());
     RCLCPP_INFO(get_logger(), "  Target frame  : %s", target_frame_.c_str());
+    RCLCPP_INFO(get_logger(), "  [Sensors] L1: %s | L2: %s | Depth: %s",
+        enable_lidar1_ ? "ON" : "OFF", enable_lidar2_ ? "ON" : "OFF",
+        enable_depth_  ? "ON" : "OFF");
     RCLCPP_INFO(get_logger(), "  Max range     : %.1f m (ROI crop)", max_range_);
     RCLCPP_INFO(get_logger(), "  Z min crop    : %.2f m (sub-floor removal%s)",
         z_min_crop_, z_min_crop_ > -999.0 ? "" : " [OFF]");
@@ -686,14 +699,16 @@ sensor_msgs::msg::PointCloud2::SharedPtr GroundSegmentationFusionNode::nearestMs
 
 void GroundSegmentationFusionNode::tryProcessFusion()
 {
-    // هر سه سنسور باید حداقل یک بار داده داده باشند
-    if (lidar1_buf_.empty() || lidar2_buf_.empty() || depth_buf_.empty()) return;
+    // سنسورهای فعال باید حداقل یک بار داده داده باشند
+    if ((enable_lidar1_ && lidar1_buf_.empty()) ||
+        (enable_lidar2_ && lidar2_buf_.empty()) ||
+        (enable_depth_  && depth_buf_.empty())) return;
 
-    // ── stamp مرجع: جدیدترین stamp میان سه سنسور ─────────────────────────
-    const rclcpp::Time s1(lidar1_buf_.back()->header.stamp);
-    const rclcpp::Time s2(lidar2_buf_.back()->header.stamp);
-    const rclcpp::Time sd(depth_buf_.back()->header.stamp);
-    const rclcpp::Time ref_stamp = std::max({s1, s2, sd});
+    // ── stamp مرجع: جدیدترین stamp میان سنسورهای فعال ────────────────────
+    rclcpp::Time ref_stamp(0, 0, RCL_ROS_TIME);
+    if (enable_lidar1_) ref_stamp = std::max(ref_stamp, rclcpp::Time(lidar1_buf_.back()->header.stamp));
+    if (enable_lidar2_) ref_stamp = std::max(ref_stamp, rclcpp::Time(lidar2_buf_.back()->header.stamp));
+    if (enable_depth_)  ref_stamp = std::max(ref_stamp, rclcpp::Time(depth_buf_.back()->header.stamp));
 
     // فریم جدیدتری نسبت به آخرین پردازش نیامده (مثلاً پیام قدیمی‌تر یک سنسور رسیده)
     if (has_last_ref_ && ref_stamp <= last_ref_stamp_) return;
@@ -708,35 +723,50 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     last_ref_stamp_    = ref_stamp;
     has_last_ref_      = true;
 
-    // ── انتخاب نزدیک‌ترین پیام هر سنسور به stamp مرجع ────────────────────
-    auto lidar1_msg = nearestMsg(lidar1_buf_, ref_stamp);
-    auto lidar2_msg = nearestMsg(lidar2_buf_, ref_stamp);
-    auto depth_msg  = nearestMsg(depth_buf_,  ref_stamp);
-    if (!lidar1_msg || !lidar2_msg || !depth_msg) return;
+    // ── انتخاب نزدیک‌ترین پیام هر سنسورِ فعال به stamp مرجع ──────────────
+    sensor_msgs::msg::PointCloud2::SharedPtr lidar1_msg, lidar2_msg, depth_msg;
+    if (enable_lidar1_) { lidar1_msg = nearestMsg(lidar1_buf_, ref_stamp); if (!lidar1_msg) return; }
+    if (enable_lidar2_) { lidar2_msg = nearestMsg(lidar2_buf_, ref_stamp); if (!lidar2_msg) return; }
+    if (enable_depth_)  { depth_msg  = nearestMsg(depth_buf_,  ref_stamp); if (!depth_msg)  return; }
 
-    RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f | dL1=%.0f dL2=%.0f dD=%.0f ms",
-        ref_stamp.seconds(),
-        std::fabs((rclcpp::Time(lidar1_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
-        std::fabs((rclcpp::Time(lidar2_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
-        std::fabs((rclcpp::Time(depth_msg->header.stamp)  - ref_stamp).seconds()) * 1000.0);
+    if (enable_lidar1_ && enable_lidar2_ && enable_depth_) {
+        RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f | dL1=%.0f dL2=%.0f dD=%.0f ms",
+            ref_stamp.seconds(),
+            std::fabs((rclcpp::Time(lidar1_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
+            std::fabs((rclcpp::Time(lidar2_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
+            std::fabs((rclcpp::Time(depth_msg->header.stamp)  - ref_stamp).seconds()) * 1000.0);
+    } else {
+        RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f (partial sensors)", ref_stamp.seconds());
+    }
 
-    // ── تبدیل هر سه ابر به target_frame در زمان مرجع ─────────────────────
-    auto lidar1_cloud = transformCloud(*lidar1_msg,
-        lidar1_msg->header.frame_id, target_frame_, ref_stamp);
-    auto lidar2_cloud = transformCloud(*lidar2_msg,
-        lidar2_msg->header.frame_id, target_frame_, ref_stamp);
-    auto depth_cloud = transformCloud(*depth_msg,
-        depth_msg->header.frame_id, target_frame_, ref_stamp);
-    if (!lidar1_cloud || !lidar2_cloud || !depth_cloud) {
+    // ── تبدیل ابرِ هر سنسورِ فعال به target_frame در زمان مرجع ────────────
+    pcl::PointCloud<PointT>::Ptr lidar1_cloud, lidar2_cloud, depth_cloud;
+    if (lidar1_msg)
+        lidar1_cloud = transformCloud(*lidar1_msg,
+            lidar1_msg->header.frame_id, target_frame_, ref_stamp);
+    if (lidar2_msg)
+        lidar2_cloud = transformCloud(*lidar2_msg,
+            lidar2_msg->header.frame_id, target_frame_, ref_stamp);
+    if (depth_msg)
+        depth_cloud = transformCloud(*depth_msg,
+            depth_msg->header.frame_id, target_frame_, ref_stamp);
+    if ((enable_lidar1_ && !lidar1_cloud) ||
+        (enable_lidar2_ && !lidar2_cloud) ||
+        (enable_depth_  && !depth_cloud)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
             "[FUSION] frame dropped (TF unavailable) — total drops: %ld", tf_drop_count_);
         return;
     }
 
     // ── داون‌سیمپل جداگانه (لیدارها دقیق‌تر از دوربین عمق) ───────────────
-    auto lidar1_ds = voxelDownsample(lidar1_cloud, lidar_voxel_leaf_);
-    auto lidar2_ds = voxelDownsample(lidar2_cloud, lidar_voxel_leaf_);
-    auto depth_ds  = voxelDownsample(depth_cloud,  depth_voxel_leaf_);
+    // ⚠ متغیرها پایین‌تر در depth-confirm استفاده می‌شوند؛ برای سنسورِ
+    // غیرفعال ابرِ خالی می‌مانند.
+    auto lidar1_ds = pcl::PointCloud<PointT>::Ptr(new pcl::PointCloud<PointT>);
+    auto lidar2_ds = pcl::PointCloud<PointT>::Ptr(new pcl::PointCloud<PointT>);
+    auto depth_ds  = pcl::PointCloud<PointT>::Ptr(new pcl::PointCloud<PointT>);
+    if (lidar1_cloud) lidar1_ds = voxelDownsample(lidar1_cloud, lidar_voxel_leaf_);
+    if (lidar2_cloud) lidar2_ds = voxelDownsample(lidar2_cloud, lidar_voxel_leaf_);
+    if (depth_cloud)  depth_ds  = voxelDownsample(depth_cloud,  depth_voxel_leaf_);
 
     pcl::PointCloud<PointT>::Ptr fused(new pcl::PointCloud<PointT>);
     *fused += *lidar1_ds;
@@ -784,7 +814,9 @@ void GroundSegmentationFusionNode::tryProcessFusion()
         fused->size(), fused_cropped->size());
 
     // ── هدر خروجی: stamp مرجع (همهٔ خروجی‌ها یک زمان دارند) ─────────────
-    std_msgs::msg::Header ref_header = lidar1_msg->header;
+    // (frame_id از تاپیک‌ها گرفته نمی‌شود تا با lidar1 غیرفعال هم کار کند)
+    std_msgs::msg::Header ref_header;
+    ref_header.frame_id = target_frame_;
     ref_header.stamp = ref_stamp;
 
     publishCloud(ref_header, fused_cropped, fused_pub_);
@@ -808,7 +840,7 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     // ── تأیید obstacle دوربین با شواهد لیدار ─────────────────────────────
     // خوشه‌های Camera-only بدون پشتیبانی لیدار حذف می‌شوند؛ نقاط LiDAR-only
     // و نقاط ناحیهٔ هم‌پوشان دست‌نخورده می‌مانند (پورت از نسخهٔ استاتیک).
-    if (confirm_depth_with_lidar_) {
+    if (confirm_depth_with_lidar_ && enable_depth_) {
         pcl::PointCloud<PointT>::Ptr depth_obs(new pcl::PointCloud<PointT>);
         pcl::PointCloud<PointT>::Ptr lidar_obs(new pcl::PointCloud<PointT>);
         splitObstaclePointsBySource(result.obstacle,
@@ -834,9 +866,9 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     detectObstacles(result.obstacle, ref_header);
 
     // ── علامت‌گذاری stampهای پردازش‌شده برای هر سنسور ───────────────────
-    last_fused_stamp_[static_cast<int>(SensorId::LIDAR1)] = rclcpp::Time(lidar1_msg->header.stamp);
-    last_fused_stamp_[static_cast<int>(SensorId::LIDAR2)] = rclcpp::Time(lidar2_msg->header.stamp);
-    last_fused_stamp_[static_cast<int>(SensorId::DEPTH)]  = rclcpp::Time(depth_msg->header.stamp);
+    if (lidar1_msg) last_fused_stamp_[static_cast<int>(SensorId::LIDAR1)] = rclcpp::Time(lidar1_msg->header.stamp);
+    if (lidar2_msg) last_fused_stamp_[static_cast<int>(SensorId::LIDAR2)] = rclcpp::Time(lidar2_msg->header.stamp);
+    if (depth_msg)  last_fused_stamp_[static_cast<int>(SensorId::DEPTH)]  = rclcpp::Time(depth_msg->header.stamp);
 }
 
 

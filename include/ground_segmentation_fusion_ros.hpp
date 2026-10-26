@@ -214,6 +214,10 @@ private:
     std::string lidar1_topic_;     // پیش‌فرض: /airy1/points  (frame: airy1_link)
     std::string lidar2_topic_;     // پیش‌فرض: /airy2/points  (frame: airy2_link)
     std::string depth_topic_;      // پیش‌فرض: /camera/camera/depth/color/points
+    // ── فعال/غیرفعال کردن هر سنسور (false = عدم subscribe و عدم انتظار در sync) ──
+    bool   enable_lidar1_ = true;
+    bool   enable_lidar2_ = true;
+    bool   enable_depth_  = true;
     std::string target_frame_;     // پیش‌فرض: base_link (باید با فریم فایل‌های GT یکی باشد)
     double lidar_voxel_leaf_;
     double depth_voxel_leaf_;
