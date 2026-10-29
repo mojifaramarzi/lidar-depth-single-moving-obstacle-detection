@@ -1,11 +1,14 @@
 #include "evaluation_node.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <pcl/io/pcd_io.h>
 #include <sstream>
 
 // حداکثر سن پیام در بافر قبل از پاک شدن [s]
@@ -37,6 +40,19 @@ EvaluationNode::EvaluationNode()
     declare_parameter("sensor", std::string(""));
     declare_parameter("scenario", std::string(""));
     declare_parameter("seg_runtime_topic", std::string("/seg_runtime_ms"));
+    declare_parameter("pipeline_runtime_topic", std::string("/pipeline_runtime_ms"));
+    // دورهٔ نامی فریم ورودی؛ فاصلهٔ stamp بزرگ‌تر از ۱٫۵ برابر آن = فریم(های) گمشده
+    declare_parameter("frame_period_s", 0.10);
+    // پروفایل سرعت ذوزنقه‌ای: ربات با این شتاب از 0 به approach_speed می‌رسد (0 = پرش آنی)
+    declare_parameter("approach_accel", 0.0);
+    // ذخیرهٔ ابر نقاط اطراف هدف مورد انتظار در هر فریم قابل‌ارزیابی (<exp_dir>/target_clouds/*.pcd)
+    // intensity: 0 = ground، 1 = obstacle. برای دیدن اینکه هدف ground شده، حذف شده یا اصلاً نقطه ندارد.
+    declare_parameter("dump_target_cloud", false);
+    declare_parameter("dump_window_m", 1.5);
+    // راهروی عرضی ROI حول مسیر ربات [m]؛ ≤0 = خاموش (کل ±زاویه‌ها)
+    declare_parameter("roi_max_abs_y_m", -1.0);
+    // جعبهٔ حذف از ROI [xmin,xmax,ymin,ymax,zmin,zmax]؛ خالی = خاموش
+    declare_parameter("roi_exclude_box", std::vector<double>{});
     declare_parameter("use_x_distance", false);   // true = فاصله فقط روی محور x (نه hypot)
 
     // ── ROI (پروتکل §۱) ────────────────────────────────────────────────────
@@ -76,6 +92,19 @@ EvaluationNode::EvaluationNode()
     get_parameter("scenario", scenario_);
     std::string seg_rt_topic;
     get_parameter("seg_runtime_topic", seg_rt_topic);
+    std::string pipeline_rt_topic;
+    get_parameter("pipeline_runtime_topic", pipeline_rt_topic);
+    get_parameter("frame_period_s", frame_period_s_);
+    get_parameter("approach_accel", approach_accel_);
+    get_parameter("dump_target_cloud", dump_target_cloud_);
+    get_parameter("dump_window_m", dump_window_m_);
+    get_parameter("roi_max_abs_y_m", roi_max_abs_y_);
+    get_parameter("roi_exclude_box", roi_exclude_box_);
+    if (!roi_exclude_box_.empty() && roi_exclude_box_.size() != 6) {
+        RCLCPP_WARN(get_logger(), "roi_exclude_box باید ۶ مقدار داشته باشد؛ نادیده گرفته شد");
+        roi_exclude_box_.clear();
+    }
+    if (frame_period_s_ <= 1e-3) frame_period_s_ = 0.10;
     get_parameter("use_x_distance", use_x_distance_);
 
     get_parameter("roi_min_range", roi_min_range_);
@@ -177,6 +206,9 @@ EvaluationNode::EvaluationNode()
     sub_seg_rt_ = create_subscription<std_msgs::msg::Float64>(
         seg_rt_topic, rclcpp::QoS(100),
         std::bind(&EvaluationNode::segRuntimeCallback, this, std::placeholders::_1));
+    sub_pipeline_rt_ = create_subscription<std_msgs::msg::Float64>(
+        pipeline_rt_topic, rclcpp::QoS(100),
+        std::bind(&EvaluationNode::pipelineRuntimeCallback, this, std::placeholders::_1));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -189,6 +221,14 @@ void EvaluationNode::printRoiConfig() const
                 roi_min_range_, roi_max_range_,
                 roi_min_angle_deg_, roi_max_angle_deg_,
                 roi_min_z_, roi_max_z_);
+    if (roi_max_abs_y_ > 0.0)
+        RCLCPP_INFO(get_logger(), "  ROI corridor: |y| <= %.2f m", roi_max_abs_y_);
+    if (roi_exclude_box_.size() == 6)
+        RCLCPP_INFO(get_logger(), "  ROI exclude box: x[%.2f,%.2f] y[%.2f,%.2f] z[%.2f,%.2f]",
+                    roi_exclude_box_[0], roi_exclude_box_[1], roi_exclude_box_[2],
+                    roi_exclude_box_[3], roi_exclude_box_[4], roi_exclude_box_[5]);
+    if (approach_accel_ > 1e-6)
+        RCLCPP_INFO(get_logger(), "  Speed profile: trapezoid, accel = %.2f m/s^2", approach_accel_);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -226,7 +266,8 @@ void EvaluationNode::openCsvFiles()
     std::filesystem::create_directories(exp_dir_);
 
     // ── فایل جامع نتایج (یک ردیف به ازای هر آزمایش) ────────────────────────
-    const std::string table_path = output_dir_ + "/results_table.csv";
+    // v2: ستون‌های جدید (فریم‌های گمشده، e2e، pipeline) → فایل جدا تا با جدول قدیمی قاطی نشود
+    const std::string table_path = output_dir_ + "/results_table_v2.csv";
     table_header_written_ = std::filesystem::exists(table_path);
     f_summary_.open(table_path, std::ios::app);
 
@@ -236,7 +277,10 @@ void EvaluationNode::openCsvFiles()
     f_frames_ << "stamp_sec,n_input,n_ground,n_obstacle,raw_fp_points,"
                  "n_detections,n_in_roi,n_matched,n_fp,latency_ms,"
                  "expected_distance_m,det_range_m,range_err_m,"
-                 "cand_x,cand_y,cand_z,dxy_to_target,dz_to_target\n";
+                 "cand_x,cand_y,cand_z,dxy_to_target,dz_to_target,"
+                 "frames_missed_before,n_markers,"
+                 "marker0_x,marker0_y,marker0_z,marker1_x,marker1_y,marker1_z,"
+                 "marker2_x,marker2_y,marker2_z\n";
 
     f_timing_.open(exp_dir_ + "/timing.csv");
     f_timing_ << "stamp_sec,pipeline_latency_ms\n";
@@ -255,6 +299,23 @@ void EvaluationNode::inputCallback(const sensor_msgs::msg::PointCloud2::SharedPt
     a.stamp       = rclcpp::Time(msg->header.stamp);
     a.msg         = *msg;
     a.arrival_sec = nowWallSec();
+    // پخش مجدد bag (زمان به عقب پرید): بافرها را پاک کن تا فریم‌های دور قبلی با
+    // stamp مشابه جفت نشوند (باعث latency منفی −26 s و آمار مخلوط می‌شد).
+    const double in_sec = a.stamp.seconds();
+    if (last_input_stamp_sec_ >= 0.0 && in_sec < last_input_stamp_sec_ - 2.0) {
+        bag_restarts_++;
+        RCLCPP_WARN(get_logger(),
+            "[EVAL] زمان bag %.1f s به عقب برگشت (پخش مجدد #%ld). بافرها پاک شدند؛ "
+            "آمار این اجرا چند پخش را مخلوط می‌کند — بهتر است نود را برای هر پخش دوباره راه بیندازید.",
+            last_input_stamp_sec_ - in_sec, bag_restarts_);
+        input_arrivals_.clear();
+        ground_buf_.clear();
+        obstacle_buf_.clear();
+        markers_buf_.clear();
+        processed_ids_.clear();
+        last_stamp_sec_ = -1.0;
+    }
+    last_input_stamp_sec_ = in_sec;
     input_arrivals_.push_back(std::move(a));
     tryProcessFrame();
 }
@@ -298,6 +359,71 @@ void EvaluationNode::markersCallback(const visualization_msgs::msg::MarkerArray:
 void EvaluationNode::segRuntimeCallback(const std_msgs::msg::Float64::SharedPtr msg)
 {
     if (std::isfinite(msg->data) && msg->data >= 0.0) seg_rt_ms_vec_.push_back(msg->data);
+}
+
+void EvaluationNode::pipelineRuntimeCallback(const std_msgs::msg::Float64::SharedPtr msg)
+{
+    if (std::isfinite(msg->data) && msg->data >= 0.0) pipeline_ms_vec_.push_back(msg->data);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  مدل هدف: موقعیت مورد انتظار و قابل‌ارزیابی بودن در لحظهٔ t
+//  (یک تعریف مشترک برای ارزیابی فریم و برای شمارش فریم‌های گمشده)
+// ═══════════════════════════════════════════════════════════════════════════
+double EvaluationNode::motionStartSec(double fallback_stamp) const
+{
+    if (motion_start_time_ >= 0.0) return motion_start_time_;
+    return first_input_stamp_sec_ >= 0.0 ? first_input_stamp_sec_ : fallback_stamp;
+}
+
+double EvaluationNode::expectedDistanceAt(size_t i, double t_sec) const
+{
+    if (approach_speed_ <= 1e-6) return targets_[i].d0_m;      // STATIC
+    const double elapsed = std::max(0.0, t_sec - motionStartSec(t_sec));
+    // مسافت طی‌شدهٔ ربات: شتاب ثابت تا سرعت نامی، سپس سرعت ثابت
+    double travelled = approach_speed_ * elapsed;
+    if (approach_accel_ > 1e-6) {
+        const double t_acc = approach_speed_ / approach_accel_;
+        travelled = (elapsed < t_acc)
+            ? 0.5 * approach_accel_ * elapsed * elapsed
+            : 0.5 * approach_speed_ * t_acc + approach_speed_ * (elapsed - t_acc);
+    }
+    double d = targets_[i].d0_m - travelled;
+    // مدل توقف: ربات واقعی متوقف است ولی odom فیک ادامه می‌دهد
+    if (expected_stop_distance_m_ >= 0.0 && d < expected_stop_distance_m_)
+        d = expected_stop_distance_m_;
+    return std::max(0.0, d);
+}
+
+bool EvaluationNode::anyTargetEvaluableAt(double t_sec) const
+{
+    for (size_t i = 0; i < targets_.size(); ++i) {
+        if (approach_speed_ <= 1e-6) return true;
+        // فریم‌های انتهایی (مانع زیر ربات/عبور کرده) ارزیابی نمی‌شوند
+        if (expectedDistanceAt(i, t_sec) >= 0.1) return true;
+    }
+    return false;
+}
+
+// فریمی که پردازش یا ثبت نشده (throttle، TF، exception، گم‌شدن sync ...) در
+// stamp ها «حفره» می‌گذارد. هر حفره اگر طبق مدل هدف قابل‌ارزیابی بود شکست
+// تشخیص حساب می‌شود (نه اینکه بی‌صدا از مخرج حذف شود).
+void EvaluationNode::accountMissedFrames(double stamp_sec)
+{
+    if (last_stamp_sec_ >= 0.0 && stamp_sec > last_stamp_sec_) {
+        const double gap = stamp_sec - last_stamp_sec_;
+        if (gap > 5.0) {
+            gap_discontinuities_++;
+        } else if (gap > 1.5 * frame_period_s_) {
+            const long n_missing = std::lround(gap / frame_period_s_) - 1;
+            for (long k = 1; k <= n_missing; ++k) {
+                const double t_k = last_stamp_sec_ + gap * static_cast<double>(k) / (n_missing + 1);
+                frames_missed_total_++;
+                if (anyTargetEvaluableAt(t_k)) frames_missed_evaluable_++;
+            }
+        }
+    }
+    if (stamp_sec > last_stamp_sec_) last_stamp_sec_ = stamp_sec;
 }
 
 template <typename MsgT>
@@ -379,6 +505,23 @@ void EvaluationNode::processFrame(
     const rclcpp::Time stamp(arrival.msg.header.stamp);
     const double stamp_sec = stamp.seconds();
 
+    if (first_input_stamp_sec_ < 0.0) {
+        first_input_stamp_sec_ = stamp_sec;
+        // دامنهٔ زمانی stamp ورودی با motion_start_time نمی‌خواند → expected(t) ثابت می‌ماند
+        if (motion_start_time_ >= 0.0 && approach_speed_ > 1e-6 &&
+            std::fabs(stamp_sec - motion_start_time_) > 120.0) {
+            time_domain_mismatch_ = true;
+            RCLCPP_ERROR(get_logger(),
+                "[EVAL] ⚠ ناهماهنگی دامنهٔ زمانی: اولین stamp ورودی = %.3f ولی motion_start_time = %.3f "
+                "(اختلاف %.0f s). expected distance تا آخر ثابت می‌ماند و DR بی‌معناست. "
+                "motion_start_time را در دامنهٔ همین bag بدهید (launch: t0:=<مقدار>).",
+                stamp_sec, motion_start_time_, stamp_sec - motion_start_time_);
+        }
+    }
+    const long missed_before_total = frames_missed_total_;
+    accountMissedFrames(stamp_sec);
+    const long missed_before_row = frames_missed_total_ - missed_before_total;
+
     // ── تبدیل به ابر PCL و شمارش نقاط ──────────────────────────────────────
     pcl::PointCloud<eval::PointT>::Ptr input(new pcl::PointCloud<eval::PointT>);
     pcl::PointCloud<eval::PointT>::Ptr pred_ground(new pcl::PointCloud<eval::PointT>);
@@ -391,6 +534,7 @@ void EvaluationNode::processFrame(
     // ساختار: (x, y, z, range) برای هر کاندید داخل ROI
     struct Candidate { double x, y, z, r; };
     std::vector<Candidate> candidates;
+    std::vector<std::array<double, 3>> marker_pos;   // همهٔ CUBEهای شمرده‌شده (برای CSV)
     int n_detections = 0;
     if (markers) {
         for (const auto& mk : markers->msg.markers) {
@@ -403,10 +547,13 @@ void EvaluationNode::processFrame(
             const double x = mk.pose.position.x;
             const double y = mk.pose.position.y;
             const double z = mk.pose.position.z;
+            marker_pos.push_back({{x, y, z}});
             if (markerInRoi(x, y, z,
                             roi_min_range_, roi_max_range_,
                             roi_min_angle_deg_, roi_max_angle_deg_,
-                            roi_min_z_, roi_max_z_)) {
+                            roi_min_z_, roi_max_z_) &&
+                (roi_max_abs_y_ <= 0.0 || std::fabs(y) <= roi_max_abs_y_) &&
+                !inExcludeBox(x, y, z)) {
                 candidates.push_back(Candidate{x, y, z,
                     use_x_distance_ ? std::fabs(x) : pointRange(x, y)});
             }
@@ -421,6 +568,8 @@ void EvaluationNode::processFrame(
     long raw_fp_points = 0;
     for (const auto& p : pred_obstacle->points) {
         if (p.z < roi_min_z_ || p.z > roi_max_z_) continue;
+        if (roi_max_abs_y_ > 0.0 && std::fabs(p.y) > roi_max_abs_y_) continue;
+        if (inExcludeBox(p.x, p.y, p.z)) continue;
         const double r = pointRange(p.x, p.y);
         if (r < roi_min_range_ || r > roi_max_range_) continue;
         const double ang = pointAngleDeg(p.x, p.y);
@@ -434,30 +583,10 @@ void EvaluationNode::processFrame(
     std::vector<double> expected_dist(targets_.size(),
                                       std::numeric_limits<double>::quiet_NaN());
     std::vector<bool>   target_evaluable(targets_.size(), false);
-    if (!targets_.empty()) {
-        if (approach_speed_ > 1e-6) {
-            if (first_input_stamp_sec_ < 0.0) first_input_stamp_sec_ = stamp_sec;
-            const double t0_motion = (motion_start_time_ >= 0.0)
-                                         ? motion_start_time_ : first_input_stamp_sec_;
-            const double elapsed = std::max(0.0, stamp_sec - t0_motion);
-            for (size_t i = 0; i < targets_.size(); ++i) {
-                expected_dist[i] = targets_[i].d0_m - approach_speed_ * elapsed;
-                // مدل توقف: اگر ربات در فاصلهٔ معلومی می‌ایستد (odom فیک ادامه
-                // می‌دهد ولی ربات واقعی متوقف است)، expected روی همان فاصله می‌ماند
-                if (expected_stop_distance_m_ >= 0.0 &&
-                    expected_dist[i] < expected_stop_distance_m_) {
-                    expected_dist[i] = expected_stop_distance_m_;
-                }
-                if (expected_dist[i] < 0.0) expected_dist[i] = 0.0;
-                // فریم‌های انتهایی (مانع زیر ربات/عبور کرده) ارزیابی نمی‌شوند
-                target_evaluable[i] = (expected_dist[i] >= 0.1);
-            }
-        } else {
-            for (size_t i = 0; i < targets_.size(); ++i) {
-                expected_dist[i] = targets_[i].d0_m;
-                target_evaluable[i] = true;
-            }
-        }
+    for (size_t i = 0; i < targets_.size(); ++i) {
+        expected_dist[i]   = expectedDistanceAt(i, stamp_sec);
+        // APPROACH: فریم‌های انتهایی (مانع زیر ربات/عبور کرده) ارزیابی نمی‌شوند
+        target_evaluable[i] = (approach_speed_ <= 1e-6) || (expected_dist[i] >= 0.1);
     }
 
     // ── تطبیق هدف↔کاندید (پروتکل §۲) ──────────────────────────────────────
@@ -498,6 +627,25 @@ void EvaluationNode::processFrame(
             cand_matched[pr.c]  = true;
             target_matched_now[pr.t] = true;
             n_matched++;
+            matched_x_sum_ += candidates[pr.c].x;
+            matched_x_n_++;
+        }
+        // تشخیص علامت محور x: هدفی که match نشد ولی کاندیدی در موقعیت آینه‌ای
+        // (−ex, ey) دارد → احتمالاً جهت x ارزیابی با جهت واقعی مانع برعکس است.
+        for (size_t ti = 0; ti < targets_.size(); ++ti) {
+            if (!target_evaluable[ti] || target_taken[ti]) continue;
+            const double th = targets_[ti].angle_deg * M_PI / 180.0;
+            const double ex = expected_dist[ti] * std::cos(th);
+            const double ey = expected_dist[ti] * std::sin(th);
+            if (std::fabs(ex) < 0.3) continue;
+            for (size_t ci = 0; ci < candidates.size(); ++ci) {
+                if (cand_matched[ci]) continue;
+                if (std::fabs(candidates[ci].z - expected_target_z_m_) > match_max_dz_m_) continue;
+                if (std::hypot(candidates[ci].x + ex, candidates[ci].y - ey) <= match_tolerance_m_) {
+                    mirrored_x_hits_++;
+                    break;
+                }
+            }
         }
     }
 
@@ -632,6 +780,31 @@ void EvaluationNode::processFrame(
     }
     if (std::isfinite(range_err)) range_err_vec_.push_back(range_err);
 
+    // ── ذخیرهٔ ابر اطراف هدف (اختیاری) ──────────────────────────────────────
+    if (dump_target_cloud_ && !targets_.empty() && target_evaluable[0]) {
+        const double th = targets_[0].angle_deg * M_PI / 180.0;
+        const double ex = expected_dist[0] * std::cos(th);
+        const double ey = expected_dist[0] * std::sin(th);
+        pcl::PointCloud<pcl::PointXYZI> out;
+        auto add = [&](const pcl::PointCloud<eval::PointT>& c, float label) {
+            for (const auto& p : c.points)
+                if (std::fabs(p.x - ex) <= dump_window_m_ && std::fabs(p.y - ey) <= dump_window_m_) {
+                    pcl::PointXYZI q; q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = label;
+                    out.points.push_back(q);
+                }
+        };
+        add(*pred_ground, 0.0f);
+        add(*pred_obstacle, 1.0f);
+        out.width = static_cast<uint32_t>(out.points.size());
+        out.height = 1;
+        out.is_dense = false;
+        std::filesystem::create_directories(exp_dir_ + "/target_clouds");
+        char name[160];
+        std::snprintf(name, sizeof(name), "/target_clouds/f%04ld_t%.3f_exp%.2f.pcd",
+                      frame_count_, stamp_sec, expected_dist[0]);
+        pcl::io::savePCDFileBinary(exp_dir_ + name, out);
+    }
+
     // ── ردیف frames.csv ─────────────────────────────────────────────────────
     f_frames_ << std::fixed << std::setprecision(6)
               << stamp_sec << "," << input->size() << ","
@@ -648,6 +821,10 @@ void EvaluationNode::processFrame(
     } else {
         latency_invalid_n_++;
     }
+    // e2e: از رسیدن /fused_cloud تا رسیدن مارکرها (segmentation + clustering + tracking)
+    const double e2e_ms = (markers->arrival_sec - arrival.arrival_sec) * 1000.0;
+    if (e2e_ms >= 0.0) e2e_latency_ms_vec_.push_back(e2e_ms);
+    else               e2e_invalid_n_++;
     f_frames_ << "," << std::setprecision(3) << latency_ms;
     if (distance_m_ != -1.0 && std::isfinite(expected_dist_ref))
         f_frames_ << "," << std::setprecision(3) << expected_dist_ref;
@@ -664,10 +841,19 @@ void EvaluationNode::processFrame(
     if (std::isfinite(dbg_x)) {
         f_frames_ << "," << std::setprecision(3)
                   << dbg_x << "," << dbg_y << "," << dbg_z << ","
-                  << dbg_dxy << "," << dbg_dz << "\n";
+                  << dbg_dxy << "," << dbg_dz;
     } else {
-        f_frames_ << ",,,,,\n";
+        f_frames_ << ",,,,,";
     }
+    f_frames_ << "," << missed_before_row << "," << marker_pos.size();
+    for (size_t i = 0; i < 3; ++i) {
+        if (i < marker_pos.size())
+            f_frames_ << "," << std::setprecision(3)
+                      << marker_pos[i][0] << "," << marker_pos[i][1] << "," << marker_pos[i][2];
+        else
+            f_frames_ << ",,,";
+    }
+    f_frames_ << "\n";
     f_frames_.flush();
 
     f_timing_ << std::fixed << std::setprecision(6)
@@ -683,6 +869,8 @@ void EvaluationNode::writeSummaryAndClose()
 
     const eval::TimingSummary t   = eval::summarizeTimings(latency_ms_vec_);
     const eval::TimingSummary srt = eval::summarizeTimings(seg_rt_ms_vec_);
+    const eval::TimingSummary e2e = eval::summarizeTimings(e2e_latency_ms_vec_);
+    const eval::TimingSummary tot = eval::summarizeTimings(pipeline_ms_vec_);
 
     // ── مقایسهٔ FP: قبل و بعد از خوشه‌بندی (خواستهٔ سوپروایزر) ─────────
     std::vector<double> raw_d(raw_fp_points_vec_.begin(), raw_fp_points_vec_.end());
@@ -710,10 +898,21 @@ void EvaluationNode::writeSummaryAndClose()
     };
 
     // ── معیارهای ROI/تشخیص/FP (پروتکل §۵) ──────────────────────────────────
+    // معیار اصلی: فریم‌های قابل‌ارزیابی که پردازش/ثبت نشده‌اند شکست حساب می‌شوند
+    const long dr_den = frames_evaluable_ + frames_missed_evaluable_;
     const double detection_rate =
+        (dr_den > 0)
+            ? 100.0 * static_cast<double>(frames_detected_) / dr_den
+            : std::numeric_limits<double>::quiet_NaN();
+    // فقط روی فریم‌های پردازش‌شده (خوش‌بینانه — برای مقایسه با نتایج قبلی)
+    const double detection_rate_processed =
         (frames_evaluable_ > 0)
             ? 100.0 * static_cast<double>(frames_detected_) / frames_evaluable_
             : std::numeric_limits<double>::quiet_NaN();
+    const long frames_seen = frame_count_ + frames_missed_total_;
+    const double frame_coverage =
+        (frames_seen > 0) ? 100.0 * static_cast<double>(frame_count_) / frames_seen
+                          : std::numeric_limits<double>::quiet_NaN();
     const double frame_fp_rate =
         (frame_count_ > 0)
             ? 100.0 * static_cast<double>(frames_with_fp_) / frame_count_
@@ -724,6 +923,14 @@ void EvaluationNode::writeSummaryAndClose()
     s << "experiment_id: " << experiment_id_ << "\n"
       << "algorithm: " << (algorithm_.empty() ? "-" : algorithm_) << "\n"
       << "frames: " << frame_count_ << "\n"
+      << "time_domain_mismatch:   " << (time_domain_mismatch_ ? "YES — DR/range invalid (stamp vs motion_start_time)" : "no") << "\n"
+      << "bag_restarts:           " << bag_restarts_
+      << "   (>0 یعنی bag بیش از یک بار پخش شده؛ آمار مخلوط است)\n"
+      << "frames_missed_total:      " << frames_missed_total_
+      << "  (gap in stamps; time jumps >5s ignored: " << gap_discontinuities_ << ")\n"
+      << "frames_missed_evaluable:  " << frames_missed_evaluable_ << "\n"
+      << "frame_coverage_percent:   " << std::fixed << std::setprecision(1)
+      << (std::isnan(frame_coverage) ? 0.0 : frame_coverage) << "\n"
       << "\n[ROI definition - protocol §1]\n"
       << std::fixed << std::setprecision(2)
       << "range_m:        [" << roi_min_range_ << ", " << roi_max_range_ << "]\n"
@@ -751,7 +958,13 @@ void EvaluationNode::writeSummaryAndClose()
       << "frames_detected:        " << frames_detected_ << "\n"
       << "detection_rate_percent: "
       << (std::isnan(detection_rate) ? std::string("-")
-                                     : std::to_string(detection_rate)) << "\n"
+                                     : std::to_string(detection_rate))
+      << "   (missed evaluable frames count as failures: " << frames_detected_
+      << " / " << dr_den << ")\n"
+      << "detection_rate_processed_percent: "
+      << (std::isnan(detection_rate_processed) ? std::string("-")
+                                               : std::to_string(detection_rate_processed))
+      << "   (processed frames only)\n"
       << "mean_frame_det_rate:    "
       << (std::isnan(mean_frame_det_rate) ? std::string("-")
                                           : std::to_string(mean_frame_det_rate * 100.0))
@@ -759,9 +972,15 @@ void EvaluationNode::writeSummaryAndClose()
       << "frames_with_fp:         " << frames_with_fp_ << " / " << frame_count_ << "\n"
       << "fp_rate_percent:        "
       << (std::isnan(frame_fp_rate) ? std::string("-")
-                                    : std::to_string(frame_fp_rate)) << "\n"
+                                    : std::to_string(frame_fp_rate))
+      << "   (over processed frames; FP cannot be observed in missed frames)\n"
       << "total_fp_markers:       " << total_fp_markers_ << "\n"
       << "total_target_matches:   " << total_matched_ << "\n"
+      << "matched_mean_x_m:       "
+      << (matched_x_n_ > 0 ? std::to_string(matched_x_sum_ / matched_x_n_) : std::string("-"))
+      << "   (علامت x کاندیدهای match‌شده؛ باید با علامت x مورد انتظار یکی باشد)\n"
+      << "mirrored_x_frames:      " << mirrored_x_hits_
+      << "   (>0 و DR کم → احتمال برعکس بودن جهت x در ارزیابی)\n"
       << "\n[FP comparison - pre vs post clustering (supervisor)]\n"
       << std::fixed << std::setprecision(2)
       << "raw_fp_points/frame (pre-clustering):  mean " << raw_s.mean
@@ -810,6 +1029,18 @@ void EvaluationNode::writeSummaryAndClose()
       << "p95:    " << t.p95    << " ms\n"
       << "p99:    " << t.p99    << " ms\n"
       << "max:    " << t.max_v  << " ms\n"
+      << "\n[End-to-end latency: fused_cloud -> markers]\n"
+      << "n:      " << e2e.n << "  (invalid: " << e2e_invalid_n_ << ")\n"
+      << "mean:   " << e2e.mean   << " ms\n"
+      << "median: " << e2e.median << " ms\n"
+      << "p95:    " << e2e.p95    << " ms\n"
+      << "max:    " << e2e.max_v  << " ms\n"
+      << "\n[Total cycle time in fusion node: transform + voxel + crop + segmentation + detection]\n"
+      << "n:      " << tot.n << "\n"
+      << "mean:   " << tot.mean   << " ms\n"
+      << "median: " << tot.median << " ms\n"
+      << "p95:    " << tot.p95    << " ms\n"
+      << "max:    " << tot.max_v  << " ms\n"
       << "\n[Segmentation runtime (in-node, protocol §11)]\n"
       << "n:      " << srt.n << "\n"
       << "mean:   " << srt.mean   << " ms\n"
@@ -854,7 +1085,11 @@ void EvaluationNode::writeSummaryAndClose()
                           "latency_mean_ms,latency_median_ms,latency_p95_ms,"
                           "latency_p99_ms,latency_max_ms,"
                           "seg_rt_mean_ms,seg_rt_median_ms,seg_rt_p95_ms,"
-                          "seg_rt_p99_ms,seg_rt_max_ms\n";
+                          "seg_rt_p99_ms,seg_rt_max_ms,"
+                          "det_rate_processed_percent,frames_missed,frames_missed_evaluable,"
+                          "frame_coverage_percent,"
+                          "e2e_mean_ms,e2e_median_ms,e2e_p95_ms,"
+                          "pipeline_mean_ms,pipeline_median_ms,pipeline_p95_ms\n";
             table_header_written_ = true;
         }
         f_summary_ << std::fixed << std::setprecision(4)
@@ -893,10 +1128,19 @@ void EvaluationNode::writeSummaryAndClose()
             f_summary_ << "," << std::setprecision(3)
                        << t.mean << "," << t.median << "," << t.p95 << ","
                        << t.p99 << "," << t.max_v;
-        if (std::isnan(srt.mean)) f_summary_ << ",,,,,\n";
+        if (std::isnan(srt.mean)) f_summary_ << ",,,,,";
         else
             f_summary_ << "," << srt.mean << "," << srt.median << ","
-                       << srt.p95 << "," << srt.p99 << "," << srt.max_v << "\n";
+                       << srt.p95 << "," << srt.p99 << "," << srt.max_v;
+        f_summary_ << "," << std::setprecision(2)
+                   << (std::isnan(detection_rate_processed) ? "" : std::to_string(detection_rate_processed))
+                   << "," << frames_missed_total_ << "," << frames_missed_evaluable_
+                   << "," << std::setprecision(1) << (std::isnan(frame_coverage) ? 0.0 : frame_coverage)
+                   << "," << std::setprecision(3);
+        if (std::isnan(e2e.mean)) f_summary_ << ",,";
+        else f_summary_ << e2e.mean << "," << e2e.median << "," << e2e.p95;
+        if (std::isnan(tot.mean)) f_summary_ << ",,,\n";
+        else f_summary_ << "," << tot.mean << "," << tot.median << "," << tot.p95 << "\n";
         f_summary_.flush();
     }
 

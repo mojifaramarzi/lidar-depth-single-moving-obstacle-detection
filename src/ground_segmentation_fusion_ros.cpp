@@ -87,6 +87,7 @@ void GEMFusionPlugin::declareParameters(rclcpp::Node* node)
     node->declare_parameter("gem.lidar_height",       p.lidar_height);
     node->declare_parameter("gem.cell_size",          p.cell_size);
     node->declare_parameter("gem.th_ground",          p.th_ground);
+    node->declare_parameter("gem.low_band_min",       p.low_band_min);
     node->declare_parameter("gem.th_height_diff",     p.th_height_diff);
     node->declare_parameter("gem.min_cell_points",    p.min_cell_points);
     node->declare_parameter("gem.smooth_radius",      p.smooth_radius);
@@ -108,6 +109,7 @@ void GEMFusionPlugin::fetchParameters(rclcpp::Node* node)
     node->get_parameter("gem.lidar_height",       p.lidar_height);
     node->get_parameter("gem.cell_size",          p.cell_size);
     node->get_parameter("gem.th_ground",          p.th_ground);
+    node->get_parameter("gem.low_band_min",       p.low_band_min);
     node->get_parameter("gem.th_height_diff",     p.th_height_diff);
     node->get_parameter("gem.min_cell_points",    p.min_cell_points);
     node->get_parameter("gem.smooth_radius",      p.smooth_radius);
@@ -140,6 +142,7 @@ void GPFFusionPlugin::declareParameters(rclcpp::Node* node)
     node->declare_parameter("gpf.num_lpr",            p.num_lpr);
     node->declare_parameter("gpf.th_seeds",           p.th_seeds);
     node->declare_parameter("gpf.th_dist",            p.th_dist);
+    node->declare_parameter("gpf.low_band_min",       p.low_band_min);
     node->declare_parameter("gpf.normal_k_search",    p.normal_k_search);
     node->declare_parameter("gpf.normal_z_threshold", p.normal_z_threshold);
     node->declare_parameter("gpf.voxel_leaf_x",       p.voxel_leaf_x);
@@ -160,6 +163,7 @@ void GPFFusionPlugin::fetchParameters(rclcpp::Node* node)
     node->get_parameter("gpf.num_lpr",            p.num_lpr);
     node->get_parameter("gpf.th_seeds",           p.th_seeds);
     node->get_parameter("gpf.th_dist",            p.th_dist);
+    node->get_parameter("gpf.low_band_min",       p.low_band_min);
     node->get_parameter("gpf.normal_k_search",    p.normal_k_search);
     node->get_parameter("gpf.normal_z_threshold", p.normal_z_threshold);
     node->get_parameter("gpf.voxel_leaf_x",       p.voxel_leaf_x);
@@ -208,7 +212,13 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     declare_parameter("depth_voxel_leaf", 0.05);
     declare_parameter("max_range",            12.0);   // [m] ROI crop
     declare_parameter("z_min_crop",           -1000.0); // [m] حذف نقاط پایین‌تر از این (−1000 = off)
-    declare_parameter("min_process_interval", 0.10);   // [s] throttle (10 Hz)
+    declare_parameter("min_process_interval", 0.10);   // [s] throttle (0 = خاموش)
+    // اختلاف stamp مجاز بین سنسورهای فعال در یک فریم [s]؛ فریم‌های ناهم‌زمان رد و
+    // شمرده می‌شوند. ≤0 = کنترل خاموش.
+    declare_parameter("max_sync_diff", 0.0);
+    // true = تا وقتی همهٔ سنسورهای فعال حداقل یک پیام نداشته‌اند پردازش نکن
+    // (فریم‌های ابتدایی با یک لیدار، بدنهٔ ربات را مانع نشان می‌دادند و آمار را خراب می‌کردند)
+    declare_parameter("require_all_sensors", true);
     declare_parameter("depth_stamp_shift_ms", 0.0);
     declare_parameter("lidar1_stamp_shift_ms", 0.0);  // جبران آفست ساعت لیدار 1
     declare_parameter("lidar2_stamp_shift_ms", 0.0);  // جبران آفست ساعت لیدار 2
@@ -261,6 +271,8 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     get_parameter("max_range",            max_range_);
     get_parameter("z_min_crop",           z_min_crop_);
     get_parameter("min_process_interval", min_process_interval_);
+    get_parameter("max_sync_diff", max_sync_diff_);
+    get_parameter("require_all_sensors", require_all_sensors_);
     get_parameter("depth_stamp_shift_ms", depth_stamp_shift_ms_);
     get_parameter("lidar1_stamp_shift_ms", lidar1_stamp_shift_ms_);
     get_parameter("lidar2_stamp_shift_ms", lidar2_stamp_shift_ms_);
@@ -327,6 +339,7 @@ GroundSegmentationFusionNode::GroundSegmentationFusionNode()
     board_poses_pub_      = create_publisher<geometry_msgs::msg::PoseArray>("/board_poses", 10);
     box_poses_pub_        = create_publisher<geometry_msgs::msg::PoseArray>("/box_poses", 10);
     seg_runtime_pub_      = create_publisher<std_msgs::msg::Float64>("/seg_runtime_ms", 100);
+    pipeline_runtime_pub_ = create_publisher<std_msgs::msg::Float64>("/pipeline_runtime_ms", 100);
 
     // ── Subscribers ──────────────────────────────────────────────────────
     // subscribe فقط برای سنسورهای فعال (غیرفعال = هیچ پیامی مصرف نمی‌شود)
@@ -641,7 +654,7 @@ void GroundSegmentationFusionNode::lidar1Callback(const sensor_msgs::msg::PointC
         return;
     lidar1_buf_.push_back(msg);
     if (lidar1_buf_.size() > kSensorBufSize) lidar1_buf_.pop_front();
-    tryProcessFusion();
+    if (primarySensor() == SensorId::LIDAR1) tryProcessFusion();
 }
 
 void GroundSegmentationFusionNode::lidar2Callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
@@ -660,7 +673,7 @@ void GroundSegmentationFusionNode::lidar2Callback(const sensor_msgs::msg::PointC
         return;
     lidar2_buf_.push_back(msg);
     if (lidar2_buf_.size() > kSensorBufSize) lidar2_buf_.pop_front();
-    tryProcessFusion();
+    if (primarySensor() == SensorId::LIDAR2) tryProcessFusion();
 }
 
 void GroundSegmentationFusionNode::depthCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
@@ -680,7 +693,7 @@ void GroundSegmentationFusionNode::depthCallback(const sensor_msgs::msg::PointCl
         return;
     depth_buf_.push_back(msg);
     if (depth_buf_.size() > kSensorBufSize) depth_buf_.pop_front();
-    tryProcessFusion();
+    if (primarySensor() == SensorId::DEPTH) tryProcessFusion();
 }
 
 sensor_msgs::msg::PointCloud2::SharedPtr GroundSegmentationFusionNode::nearestMsg(
@@ -699,47 +712,77 @@ sensor_msgs::msg::PointCloud2::SharedPtr GroundSegmentationFusionNode::nearestMs
 
 void GroundSegmentationFusionNode::tryProcessFusion()
 {
-    // سنسورهای فعال باید حداقل یک بار داده داده باشند
-    if ((enable_lidar1_ && lidar1_buf_.empty()) ||
-        (enable_lidar2_ && lidar2_buf_.empty()) ||
-        (enable_depth_  && depth_buf_.empty())) return;
+    // فقط از callback سنسور اصلی صدا زده می‌شود (هر فریم دقیقاً یک‌بار).
+    // سنسور اصلی الزامی است؛ سنسورهای دیگر هر زمان داده دادند وارد می‌شوند
+    // (قبلاً تا رسیدن اولین پیام همهٔ سنسورها فریم‌های ابتدای bag دور ریخته می‌شد).
+    const auto& primary_buf =
+        primarySensor() == SensorId::LIDAR1 ? lidar1_buf_ :
+        primarySensor() == SensorId::LIDAR2 ? lidar2_buf_ : depth_buf_;
+    if (primary_buf.empty()) return;
 
-    // ── stamp مرجع: جدیدترین stamp میان سنسورهای فعال ────────────────────
-    rclcpp::Time ref_stamp(0, 0, RCL_ROS_TIME);
-    if (enable_lidar1_) ref_stamp = std::max(ref_stamp, rclcpp::Time(lidar1_buf_.back()->header.stamp));
-    if (enable_lidar2_) ref_stamp = std::max(ref_stamp, rclcpp::Time(lidar2_buf_.back()->header.stamp));
-    if (enable_depth_)  ref_stamp = std::max(ref_stamp, rclcpp::Time(depth_buf_.back()->header.stamp));
+    // stamp مرجع = stamp سنسور اصلی؛ همهٔ خروجی‌ها همین stamp را دارند
+    const rclcpp::Time ref_stamp(primary_buf.back()->header.stamp);
 
-    // فریم جدیدتری نسبت به آخرین پردازش نیامده (مثلاً پیام قدیمی‌تر یک سنسور رسیده)
-    if (has_last_ref_ && ref_stamp <= last_ref_stamp_) return;
+    // فریم جدیدتری نسبت به آخرین پردازش نیامده
+    // فریم تکراری (stamp تقریباً برابر، مثلاً انتشار دوباره‌ی همان ابر) پردازش نشود
+    if (has_last_ref_ && (ref_stamp - last_ref_stamp_).seconds() < 0.02) return;
 
-    // ── Throttle ──────────────────────────────────────────────────────────
+    // ── Throttle (min_process_interval=0 → خاموش) ────────────────────────
     const auto now = get_clock()->now();
-    if (has_last_process_ &&
+    if (min_process_interval_ > 0.0 && has_last_process_ &&
         (now - last_process_time_).seconds() < min_process_interval_)
         return;
+
+    // ── انتخاب نزدیک‌ترین پیام هر سنسورِ فعال به stamp مرجع ──────────────
+    // بافر خالی (سنسور هنوز شروع نشده) = آن سنسور در این فریم استفاده نمی‌شود.
+    sensor_msgs::msg::PointCloud2::SharedPtr lidar1_msg, lidar2_msg, depth_msg;
+    if (enable_lidar1_) lidar1_msg = nearestMsg(lidar1_buf_, ref_stamp);
+    if (enable_lidar2_) lidar2_msg = nearestMsg(lidar2_buf_, ref_stamp);
+    if (enable_depth_)  depth_msg  = nearestMsg(depth_buf_,  ref_stamp);
+
+    if (require_all_sensors_ &&
+        ((enable_lidar1_ && !lidar1_msg) || (enable_lidar2_ && !lidar2_msg) ||
+         (enable_depth_ && !depth_msg))) {
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+            "[FUSION] waiting for sensors (require_all_sensors=true), missing:%s%s%s",
+            (enable_lidar1_ && !lidar1_msg) ? " L1" : "",
+            (enable_lidar2_ && !lidar2_msg) ? " L2" : "",
+            (enable_depth_ && !depth_msg) ? " Depth" : "");
+        return;
+    }
+
+    // ── کنترل هم‌زمانی: بیشترین اختلاف stamp نسبت به مرجع ────────────────
+    auto dtMs = [&](const sensor_msgs::msg::PointCloud2::SharedPtr& m) {
+        return m ? std::fabs((rclcpp::Time(m->header.stamp) - ref_stamp).seconds()) * 1000.0 : 0.0;
+    };
+    const double sync_diff_ms = std::max({dtMs(lidar1_msg), dtMs(lidar2_msg), dtMs(depth_msg)});
+    if (max_sync_diff_ > 0.0 && sync_diff_ms > max_sync_diff_ * 1e3) {
+        sync_skip_count_++;
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "[SYNC] stamp spread %.0f ms > %.0f ms — frame skipped (total skipped: %ld)",
+            sync_diff_ms, max_sync_diff_ * 1e3, sync_skip_count_);
+        return;
+    }
+    sync_ok_count_++;
+    sync_diff_sum_ms_ += sync_diff_ms;
+    sync_diff_max_ms_  = std::max(sync_diff_max_ms_, sync_diff_ms);
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000,
+        "[SYNC] spread now %.1f ms | mean %.1f ms | max %.1f ms | skipped %ld / %ld",
+        sync_diff_ms, sync_diff_sum_ms_ / sync_ok_count_, sync_diff_max_ms_,
+        sync_skip_count_, sync_ok_count_ + sync_skip_count_);
+
     last_process_time_ = now;
     has_last_process_  = true;
     last_ref_stamp_    = ref_stamp;
     has_last_ref_      = true;
+    const auto t_cycle0 = std::chrono::steady_clock::now();   // کل زمان چرخه (latency)
 
-    // ── انتخاب نزدیک‌ترین پیام هر سنسورِ فعال به stamp مرجع ──────────────
-    sensor_msgs::msg::PointCloud2::SharedPtr lidar1_msg, lidar2_msg, depth_msg;
-    if (enable_lidar1_) { lidar1_msg = nearestMsg(lidar1_buf_, ref_stamp); if (!lidar1_msg) return; }
-    if (enable_lidar2_) { lidar2_msg = nearestMsg(lidar2_buf_, ref_stamp); if (!lidar2_msg) return; }
-    if (enable_depth_)  { depth_msg  = nearestMsg(depth_buf_,  ref_stamp); if (!depth_msg)  return; }
+    RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f | dL1=%.0f dL2=%.0f dD=%.0f ms%s",
+        ref_stamp.seconds(), dtMs(lidar1_msg), dtMs(lidar2_msg), dtMs(depth_msg),
+        ((enable_lidar1_ && !lidar1_msg) || (enable_lidar2_ && !lidar2_msg) ||
+         (enable_depth_ && !depth_msg)) ? " (some sensors not started yet)" : "");
 
-    if (enable_lidar1_ && enable_lidar2_ && enable_depth_) {
-        RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f | dL1=%.0f dL2=%.0f dD=%.0f ms",
-            ref_stamp.seconds(),
-            std::fabs((rclcpp::Time(lidar1_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
-            std::fabs((rclcpp::Time(lidar2_msg->header.stamp) - ref_stamp).seconds()) * 1000.0,
-            std::fabs((rclcpp::Time(depth_msg->header.stamp)  - ref_stamp).seconds()) * 1000.0);
-    } else {
-        RCLCPP_INFO(get_logger(), "[FUSION] ref=%.3f (partial sensors)", ref_stamp.seconds());
-    }
-
-    // ── تبدیل ابرِ هر سنسورِ فعال به target_frame در زمان مرجع ────────────
+    // ── تبدیل ابرِ هر سنسورِ موجود به target_frame در زمان مرجع ───────────
     pcl::PointCloud<PointT>::Ptr lidar1_cloud, lidar2_cloud, depth_cloud;
     if (lidar1_msg)
         lidar1_cloud = transformCloud(*lidar1_msg,
@@ -750,9 +793,10 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     if (depth_msg)
         depth_cloud = transformCloud(*depth_msg,
             depth_msg->header.frame_id, target_frame_, ref_stamp);
-    if ((enable_lidar1_ && !lidar1_cloud) ||
-        (enable_lidar2_ && !lidar2_cloud) ||
-        (enable_depth_  && !depth_cloud)) {
+    const auto t_tf = std::chrono::steady_clock::now();       // پایان transform
+    if ((lidar1_msg && !lidar1_cloud) ||
+        (lidar2_msg && !lidar2_cloud) ||
+        (depth_msg  && !depth_cloud)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
             "[FUSION] frame dropped (TF unavailable) — total drops: %ld", tf_drop_count_);
         return;
@@ -822,7 +866,7 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     publishCloud(ref_header, fused_cropped, fused_pub_);
 
     FusionSegmentationOutput result;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();         // شروع segmentation (پایان voxel/crop/publish)
     try {
         algorithm_->process(fused_cropped, result);
     } catch (const std::exception& e) {
@@ -840,7 +884,7 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     // ── تأیید obstacle دوربین با شواهد لیدار ─────────────────────────────
     // خوشه‌های Camera-only بدون پشتیبانی لیدار حذف می‌شوند؛ نقاط LiDAR-only
     // و نقاط ناحیهٔ هم‌پوشان دست‌نخورده می‌مانند (پورت از نسخهٔ استاتیک).
-    if (confirm_depth_with_lidar_ && enable_depth_) {
+    if (confirm_depth_with_lidar_ && depth_msg) {
         pcl::PointCloud<PointT>::Ptr depth_obs(new pcl::PointCloud<PointT>);
         pcl::PointCloud<PointT>::Ptr lidar_obs(new pcl::PointCloud<PointT>);
         splitObstaclePointsBySource(result.obstacle,
@@ -863,7 +907,22 @@ void GroundSegmentationFusionNode::tryProcessFusion()
     publishCloud(ref_header, result.obstacle, algo_obstacle_pub_);
 
     // حتی اگر ابر مانع خالی باشد صدا زده می‌شود تا trackها coast کنند
+    const auto t_det0 = std::chrono::steady_clock::now();
     detectObstacles(result.obstacle, ref_header);
+    const auto t_det1 = std::chrono::steady_clock::now();
+
+    // کل زمان این فریم: transform + voxel + crop + segmentation + تشخیص مانع تا انتشار مارکرها
+    std_msgs::msg::Float64 total_msg;
+    total_msg.data = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_cycle0).count();
+    pipeline_runtime_pub_->publish(total_msg);
+    {   // تفکیک زمان مراحل [ms] برای پیدا کردن گلوگاه
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        RCLCPP_INFO(get_logger(),
+            "[TIMING] tf=%.0f pre(voxel+crop)=%.0f seg=%.0f post(confirm+publish)=%.0f detect=%.0f total=%.0f ms",
+            ms(t_cycle0, t_tf), ms(t_tf, t0), ms(t0, t1), ms(t1, t_det0),
+            ms(t_det0, t_det1), total_msg.data);
+    }
 
     // ── علامت‌گذاری stampهای پردازش‌شده برای هر سنسور ───────────────────
     if (lidar1_msg) last_fused_stamp_[static_cast<int>(SensorId::LIDAR1)] = rclcpp::Time(lidar1_msg->header.stamp);

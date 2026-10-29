@@ -5,7 +5,7 @@
 #  تغییرات نسبت به نسخهٔ قبلی:
 #    - همهٔ ثابت‌های قبلاً compile-time (self/wall-flat/surgery/motion)
 #      اکنون پارامتر ROS هستند و از اینجا قابل تنظیم‌اند.
-#    - min_track_hits=2 → حذف جعبه‌های شبح تک‌فریمی (خروجی متناوب جراحی)
+#    - (توجه: مقدار واقعی obs.min_track_hits پایین‌تر 1 است، نه 2)
 #    - هیسترزیس حالت حرکت: ورود 0.30 / خروج 0.15 (بدون فلیکر نزدیک آستانه)
 #    - use_floor_height_gate + floor_z → ارتفاع اجسام مسطح درست سنجیده می‌شود
 #    - wall_flat_skip_boards → صفحهٔ چوبی هدف دیگر «دیوار» شمرده نمی‌شود
@@ -23,7 +23,11 @@ ground_segmentation_fusion_node:
     depth_voxel_leaf: 0.05
     max_range: 12.0             # ROI crop — با سرعت 0.5 m/s زمان پاسخ ~24s
     z_min_crop: -0.5            # ⚠️ در حرکت روی کف صاف، z کف در base_link ثابت می‌ماند
-    min_process_interval: 0.10  # 10 Hz → 5cm جابجایی ظاهری بین فریم‌ها
+    # پردازش فقط با سنسور اصلی (lidar1) شروع می‌شود → هر فریم لیدار دقیقاً یک‌بار؛ throttle لازم نیست.
+    # (0.10 = دورهٔ خود لیدار بود و فریم‌هایی با فاصلهٔ 0.0999s را تصادفی حذف می‌کرد → تعداد فریم‌های متفاوت)
+    min_process_interval: 0.0
+    # اختلاف stamp مجاز بین سنسورها در یک فریم [s]؛ 0 = بدون کنترل. فریم رد‌شده در ارزیابی «گمشده» حساب می‌شود.
+    max_sync_diff: 0.0
 
     # ── جبران حرکت / همگام‌سازی (تصمیم نهایی: docs/MOTION_COMPENSATION_DECISION.md) ──
     # دو حالت معتبر — هرگز همزمان فعال نکن:
@@ -51,14 +55,14 @@ ground_segmentation_fusion_node:
     # ── CSF ─────────────────────────────────────────────────
     csf.invert_z: false
     csf.class_threshold: 0.30
-    csf.low_band_min: 0.04        # ← همگام با static leo — بازیابی اجسام کوتاه
+    csf.low_band_min: 0.10        # ← همگام با static leo — بازیابی اجسام کوتاه
 
     # ── GEM ─────────────────────────────────────────────────
     gem.invert_z: false
     gem.lidar_height: 0.4
     gem.cell_size: 0.15
     gem.th_ground: 0.10
-    gem.low_band_min: 0.0        # ← برای اجسامِ کوتاه: 0.03-0.05
+    gem.low_band_min: 0.10       # ← هم‌تراز csf/static (قبلاً در کد خوانده نمی‌شد؛ اکنون فعال)
     gem.th_height_diff: 0.30
     gem.min_cell_points: 1
     gem.smooth_radius: 1
@@ -79,7 +83,7 @@ ground_segmentation_fusion_node:
     gpf.num_lpr: 200
     gpf.th_seeds: 0.40
     gpf.th_dist: 0.10
-    gpf.low_band_min: 0.0        # ← برای اجسامِ کوتاه: 0.03-0.05
+    gpf.low_band_min: 0.10       # ← هم‌تراز csf/static (قبلاً در کد خوانده نمی‌شد؛ اکنون فعال)
     gpf.normal_k_search: 30
     gpf.normal_z_threshold: 0.85
     gpf.voxel_leaf_x: 0.05

@@ -95,6 +95,7 @@ private:
     void obstacleCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
     void markersCallback(const visualization_msgs::msg::MarkerArray::SharedPtr msg);
     void segRuntimeCallback(const std_msgs::msg::Float64::SharedPtr msg);
+    void pipelineRuntimeCallback(const std_msgs::msg::Float64::SharedPtr msg);
 
     // ── همگام‌سازی پیام‌ها با stamp مشترک ─────────────────────────────────
     void tryProcessFrame();
@@ -107,6 +108,13 @@ private:
                       const Timed<sensor_msgs::msg::PointCloud2>* ground,
                       const Timed<sensor_msgs::msg::PointCloud2>* obstacle,
                       const Timed<visualization_msgs::msg::MarkerArray>* markers);
+
+    // ── مدل هدف (مشترک بین ارزیابی فریم و حسابداری فریم‌های گمشده) ─────────
+    double motionStartSec(double fallback_stamp) const;
+    double expectedDistanceAt(size_t target_idx, double t_sec) const;  // بعد از مدل توقف
+    bool   anyTargetEvaluableAt(double t_sec) const;
+    // فریم‌های گمشده بین دو فریم پردازش‌شدهٔ متوالی را (از روی فاصلهٔ stamp) می‌شمارد
+    void   accountMissedFrames(double stamp_sec);
 
     // ── ابزارهای ROI ───────────────────────────────────────────────────────
     static bool markerInRoi(double x, double y, double z,
@@ -134,6 +142,22 @@ private:
     double approach_speed_;  // [m/s] سرعت ربات به سمت مانع (0 = سناریوی ثابت قبلی)
     double motion_start_time_ = -1.0;  // [s] زمان شروع حرکت در دامنهٔ stamp (<0 = اولین فریم)
     bool   use_x_distance_ = false;  // true = فاصله/خطا فقط روی محور x محاسبه شود
+    double approach_accel_ = 0.0;    // [m/s²] شتاب شروع حرکت؛ 0 = پرش آنی به سرعت نامی (رفتار قبلی)
+    // جعبهٔ حذف از ROI: [xmin,xmax,ymin,ymax,zmin,zmax] (base_link). خالی = خاموش.
+    // برای اشیای متصل به ربات / مصنوع لبهٔ crop که marker ثابت می‌دهند و FP حساب می‌شدند.
+    std::vector<double> roi_exclude_box_;
+    bool inExcludeBox(double x, double y, double z) const {
+        return roi_exclude_box_.size() == 6 &&
+               x >= roi_exclude_box_[0] && x <= roi_exclude_box_[1] &&
+               y >= roi_exclude_box_[2] && y <= roi_exclude_box_[3] &&
+               z >= roi_exclude_box_[4] && z <= roi_exclude_box_[5];
+    }
+    double roi_max_abs_y_  = -1.0;   // [m] راهروی عرضی |y| ≤ w حول مسیر ربات؛ ≤0 = خاموش
+    // تشخیص خودکار اشتباه علامت محور x (خروجی در summary)
+    long   mirrored_x_hits_ = 0;     // فریم‌هایی که هدف match نشد ولی کاندیدی در موقعیت آینه‌ای (−x) بود
+    double matched_x_sum_   = 0.0;   // مجموع x کاندیدهای match‌شده
+    long   matched_x_n_     = 0;
+    double frame_period_s_ = 0.10;   // [s] دورهٔ نامی فریم‌های ورودی (لیدار ۱۰Hz) برای حسابداری فریم‌های گمشده
     std::string sensor_;     // برچسب سنسور/پیکربندی (مثلاً fusion_2lidar_1depth)
     std::string scenario_;   // برچسب سناریو (مثلاً approach_05mps)
 
@@ -185,6 +209,19 @@ private:
     std::vector<long>   n_ground_vec_;
     std::vector<long>   n_obstacle_vec_;
     long frame_count_   = 0;
+    // ── فریم‌های گمشده (پردازش/ثبت نشده) — شکست تشخیص حساب می‌شوند ──────────
+    double last_stamp_sec_ = -1.0;
+    long   frames_missed_total_     = 0;   // همهٔ فریم‌های گمشده بین فریم‌های پردازش‌شده
+    long   frames_missed_evaluable_ = 0;   // آن‌هایی که طبق مدل هدف قابل‌ارزیابی بودند
+    bool   dump_target_cloud_       = false; // ذخیرهٔ PCD اطراف هدف مورد انتظار (برای بازبینی دستی)
+    double dump_window_m_           = 1.5;   // نیم‌اندازهٔ پنجرهٔ XY حول هدف [m]
+    double last_input_stamp_sec_    = -1.0;  // برای تشخیص شروع مجدد bag
+    bool   time_domain_mismatch_    = false; // stamp ورودی با motion_start_time هم‌دامنه نیست
+    long   bag_restarts_            = 0;     // تعداد دفعاتی که زمان bag به عقب برگشته (پخش مجدد)
+    long   gap_discontinuities_     = 0;   // پرش‌های زمانی > ۵s (شمرده نمی‌شوند)
+    std::vector<double> e2e_latency_ms_vec_;   // از رسیدن /fused_cloud تا رسیدن مارکرها
+    std::vector<double> pipeline_ms_vec_;      // کل چرخهٔ نود فیوژن (/pipeline_runtime_ms)
+    long e2e_invalid_n_ = 0;
     long latency_invalid_n_ = 0; // نمونه‌های منفی (تحویل نامرتب زیر فشار صف)
 
     // ── معیارهای ROI/تشخیص/FP (پروتکل §۲-§۴) ────────────────────────────────
@@ -210,6 +247,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_obstacle_;
     rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr sub_markers_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_seg_rt_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_pipeline_rt_;
 };
 
 #endif // EVALUATION_NODE_HPP_

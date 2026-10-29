@@ -22,11 +22,29 @@ DOCTOR    = os.path.expanduser('~/ros2_ws/stamp_doctor.py')
 # ── تنظیمات آزمایش ─────────────────────────────────────────────────────
 # زمان شروع حرکت ربات در دامنهٔ /clock bag (با stamp_sync_check روی /fix/* چک کنید).
 # همین مقدار به نود ارزیابی هم داده می‌شود تا expected(t) = d0 − v·(t − START_TIME) درست باشد.
-START_TIME     = 1790342387.0
+# ⚠️ بازبینی با خروجی ۳ اجرا (EXP_MOVING_002): حرکت واقعی از حدود ۳۹۳٫۰ شروع می‌شود (نه ۳۸۷٫۰):
+# مارکر ثابت (−1.48, 3.07) از t≈393.0 شروع به جابه‌جایی می‌کند و تا ≈398.1 می‌رسد به x=+0.49.
+START_TIME     = 1790342393.0
 APPROACH_SPEED = 0.5      # [m/s] باید با --vx فیک‌ادومتری یکی باشد
 # ⚠️ فاصلهٔ اولیهٔ مانع در لحظهٔ START_TIME [m]. -1 = ارزیابی فاصله غیرفعال.
-DISTANCE_M     = 2.50
+# هدف واقعاً روی محور −x است (z≈0.04، y≈+0.1..0.3) و در t≈393.2 در x≈−2.9..−3.0 دیده می‌شود.
+# مقدار ۲٫۸۵ از فیت ترک هدف در ۳ اجرا آمده؛ با متر اندازه‌گیری شده واقعی جایگزین کنید.
+DISTANCE_M     = 2.85
+# پروفایل واقعی سرعت: ربات با این شتاب [m/s²] از 0 به APPROACH_SPEED می‌رسد.
+# 0.0 = پرش آنی (مدل قدیمی، سرعت ثابت). از odom/cmd_vel واقعی یا مشاهده تخمین بزنید.
+# از جابه‌جایی مارکر ثابت: سرعت ≈0.06→0.17→0.3→0.52 m/s در ~۱٫۹ s (شتاب ≈0.27) سپس ≈0.5 m/s.
+APPROACH_ACCEL = 0.27
+# ⚠️ فاصلهٔ توقف واقعی ربات تا مانع [m]؛ −1 = بدون مدل توقف (expected از 0.1 m پایین‌تر
+# هدف را non-evaluable می‌کند). اگر ربات مثلاً در 0.5 m می‌ایستد حتماً مقدار دهید.
+# مجموع جابه‌جایی صحنه ≈۲٫۰ m؛ پس ربات حدود d0−2.0 ≈ 0.85–0.9 m مانده می‌ایستد (تخمین؛ با متر چک کنید).
+STOP_DISTANCE_M = 0.9
 EXPERIMENT_ID  = 'EXP_MOVING_002'
+# جهت هدف در base_link: 0 = روی +x، 180 = روی −x. در این داده هدف روی −x است
+# (قبلاً 0 بود و ارزیابی هدف را سمت اشتباه می‌جست).
+EXPECTED_ANGLE_DEG = 180.0
+# True = برای هر فریم قابل‌ارزیابی ابر نقاط اطراف هدف را در <exp_dir>/target_clouds/ ذخیره کن
+# (برای بازبینی اینکه هدف ground شده / حذف شده / اصلاً نقطه ندارد). بعد از تحلیل False کنید.
+DUMP_TARGET_CLOUD = True
 ALGORITHM      = 'csf'
 
 # ── ROI ارزیابی (پروتکل §۱ — باید برای همهٔ آزمایش‌ها یکسان باشد) ────────
@@ -36,6 +54,9 @@ ROI_MIN_ANGLE = -180.0    # [deg]
 ROI_MAX_ANGLE =  180.0    # [deg]
 ROI_MIN_Z     = -0.50     # [m]
 ROI_MAX_Z     =  2.00     # [m]
+# راهروی عرضی حول مسیر ربات: فقط |y| ≤ w در ROI حساب می‌شود (FP بیرون از مسیر شمرده نمی‌شود).
+# −1 = خاموش (کل ۳۶۰°). برای همهٔ الگوریتم‌ها باید یکسان باشد.
+ROI_MAX_ABS_Y = -1.0      # [m]
 MATCH_TOL_M   = 0.50      # [m] حداکثر خطای 3D تطبیق کاندید با هدف
 CONFIRM_FRAMES = 2        # پنجرهٔ تأیید زمانی (باید ≥ min_track_hits نود پردازش)
 
@@ -78,6 +99,8 @@ def generate_launch_description():
                 {'lidar2_topic': '/fix/airy2/points'},
                 {'depth_topic': '/fix/camera/camera/depth/color/points'},
                 {'depth_stamp_shift_ms': 0.0},
+                # الگوریتم فیوژن باید با برچسب نود ارزیابی یکی باشد (قبلاً فقط از YAML = csf می‌آمد)
+                {'algorithm': ALGORITHM},
                 {'use_sim_time': True},
             ],
             output='screen'),
@@ -93,6 +116,10 @@ def generate_launch_description():
                 'scenario': 'approach_05mps',
                 'distance_m': DISTANCE_M,
                 'approach_speed': APPROACH_SPEED,
+                'approach_accel': APPROACH_ACCEL,
+                'dump_target_cloud': DUMP_TARGET_CLOUD,
+                'expected_stop_distance_m': STOP_DISTANCE_M,
+                'roi_max_abs_y_m': ROI_MAX_ABS_Y,
                 'motion_start_time': START_TIME,
                 # ROI (پروتکل §۱)
                 'roi_min_range': ROI_MIN_RANGE,
@@ -104,10 +131,12 @@ def generate_launch_description():
                 # تطبیق (پروتکل §۲)
                 'match_tolerance_m': MATCH_TOL_M,
                 'confirmation_frames': CONFIRM_FRAMES,
-                'expected_angle_deg': 0.0,
-                'extra_target_angles_deg': EXTRA_TARGET_ANGLES,
-                'extra_target_distances_m': EXTRA_TARGET_DISTANCES,
+                'expected_angle_deg': EXPECTED_ANGLE_DEG,
                 'use_sim_time': True,
+                # لیست خالی در launch خطا می‌دهد (tuple)؛ فقط وقتی پر است پاس داده می‌شود
+                **({'extra_target_angles_deg': [float(v) for v in EXTRA_TARGET_ANGLES],
+                    'extra_target_distances_m': [float(v) for v in EXTRA_TARGET_DISTANCES]}
+                   if EXTRA_TARGET_ANGLES else {}),
             }],
             output='screen'),
     ])
